@@ -517,6 +517,13 @@ function json(obj, status, headers) {
 }
 
 function err(msg, status) { return json({ error: msg }, status || 400); }
+// 归档三件套：isArchived 严格 === true（防脏数据 truthy 误判）；guardArchived 拦写端点；pickArchived 按 ?archived= 分流
+function isArchived(x) { return !!x && x.archived === true; }
+function guardArchived(item) { return isArchived(item) ? err('该项已归档，请先恢复') : null; }
+function pickArchived(list, url) {
+  const want = !!(url && url.searchParams && url.searchParams.get('archived') === '1');
+  return (list || []).filter((x) => isArchived(x) === want);
+}
 
 function matchRoute(method, pathname) {
   const routes = [
@@ -588,6 +595,7 @@ function matchRoute(method, pathname) {
     ['DELETE', /^\/api\/knowledge\/([^/]+)$/],
     ['POST', /^\/api\/knowledge\/([^/]+)\/use$/],
     ['POST', /^\/api\/knowledge\/([^/]+)\/history$/],
+    ['POST', /^\/api\/(memberships|vouchers|knowledge)\/([^/]+)\/(archive|unarchive)$/],
     ['POST', /^\/api\/shutdown$/],
   ];
   for (const [m, re] of routes) {
@@ -1733,7 +1741,7 @@ async function handle(method, pathname, url, body, req) {
 
   // ---- 扩展资产：会员卡/储值卡（移植自 Benefit Tracker）----
   if (pathname === '/api/memberships' && method === 'GET') {
-    const list = getMemberships().map((m) => ({ ...m, remaining: A.membershipRemaining(m) }));
+    const list = pickArchived(getMemberships(), url).map((m) => ({ ...m, remaining: A.membershipRemaining(m) }));
     return json(list);
   }
   if (pathname === '/api/memberships' && method === 'POST') {
@@ -1770,6 +1778,8 @@ async function handle(method, pathname, url, body, req) {
     const list = getMemberships();
     const m = list.find((x) => x.id === memTxnMatch[1]);
     if (!m) return err('会员卡不存在', 404);
+    const blocked = guardArchived(m);
+    if (blocked) return blocked;
     const b = body || {};
     if (m.mode === 'amount') {
       const amount = Number(b.amount);
@@ -1804,7 +1814,7 @@ async function handle(method, pathname, url, body, req) {
 
   // ---- 扩展资产：卡/票（券）----
   if (pathname === '/api/vouchers' && method === 'GET') {
-    const list = getVouchers().map((v) => ({
+    const list = pickArchived(getVouchers(), url).map((v) => ({
       ...v,
       remaining: A.voucherRemaining(v),
       // type 兜底：数据文件被手改/旧版遗留类型（normalizeVoucher 只在写入时归一化），
@@ -1846,6 +1856,8 @@ async function handle(method, pathname, url, body, req) {
     const list = getVouchers();
     const v = list.find((x) => x.id === vchUseMatch[1]);
     if (!v) return err('券不存在', 404);
+    const blocked = guardArchived(v);
+    if (blocked) return blocked;
     const b = body || {};
     if (b.undo) {
       if (v.usedUses <= 0) return err('没有可撤销的核销');
@@ -1875,6 +1887,8 @@ async function handle(method, pathname, url, body, req) {
     const list = getVouchers();
     const v = list.find((x) => x.id === vchTopMatch[1]);
     if (!v) return err('券不存在', 404);
+    const blocked = guardArchived(v);
+    if (blocked) return blocked;
     if (v.mode !== 'amount') return err('仅储值型支持充值/金额核销');
     const b = body || {};
     const amount = Number(b.amount);
@@ -1926,7 +1940,7 @@ async function handle(method, pathname, url, body, req) {
 
   // ---- 扩展资产：知识库 ----
   if (pathname === '/api/knowledge' && method === 'GET') {
-    const list = getKnowledge().map((k) => ({ ...k, active: !k.lifetime && (!k.expiry || k.expiry >= U.todayStr()) }));
+    const list = pickArchived(getKnowledge(), url).map((k) => ({ ...k, active: !k.lifetime && (!k.expiry || k.expiry >= U.todayStr()) }));
     return json(list);
   }
   if (pathname === '/api/knowledge' && method === 'POST') {
@@ -1962,6 +1976,8 @@ async function handle(method, pathname, url, body, req) {
     const list = getKnowledge();
     const k = list.find((x) => x.id === kgUseMatch[1]);
     if (!k) return err('资源不存在', 404);
+    const blocked = guardArchived(k);
+    if (blocked) return blocked;
     const b = body || {};
     const q = k.quota || { count: 0, countMax: 0, balance: 0, download: 0, call: 0 };
     if (b.undo) {
@@ -1991,6 +2007,8 @@ async function handle(method, pathname, url, body, req) {
     const list = getKnowledge();
     const k = list.find((x) => x.id === kgHisMatch[1]);
     if (!k) return err('资源不存在', 404);
+    const blocked = guardArchived(k);
+    if (blocked) return blocked;
     const b = body || {};
     const amount = Number(b.amount);
     if (!isFinite(amount) || amount < 0) return err('金额必须不小于 0');
@@ -2002,11 +2020,29 @@ async function handle(method, pathname, url, body, req) {
     return json({ ok: true, history: rec }, 201);
   }
 
+  // ---- 归档/恢复（幂等）：archived === true 的项不进提醒/日历/统计/动态，写端点全部拦截 ----
+  const archMatch = pathname.match(/^\/api\/(memberships|vouchers|knowledge)\/([^/]+)\/(archive|unarchive)$/);
+  if (archMatch && method === 'POST') {
+    const [, kind, id, action] = archMatch;
+    const label = kind === 'memberships' ? '会员卡' : kind === 'vouchers' ? '卡/票' : '资源';
+    const storeKey = kind === 'memberships' ? 'memberships' : kind === 'vouchers' ? 'vouchers' : 'knowledge';
+    const list = store.readArray(storeKey);
+    const cur = list.find((x) => x.id === id);
+    if (!cur) return err(label + '不存在', 404);
+    const want = action === 'archive';
+    if (isArchived(cur) === want) return json(cur); // 幂等：重复归档/恢复直接返回，不重复写盘
+    const rec = want ? { ...cur, archived: true, archivedAt: now.toISOString() } : { ...cur, archived: false, archivedAt: '' };
+    list.splice(list.indexOf(cur), 1, rec);
+    store.write(storeKey, list);
+    return json(rec);
+  }
+
   // ---- 扩展资产：聚合统计 / 统一动态流 / 到期扫描 ----
   if (pathname === '/api/assets/stats' && method === 'GET') {
-    const mems = getMemberships();
-    const vchs = getVouchers();
-    const kgs = getKnowledge();
+    const mems = getMemberships().filter((x) => !isArchived(x)); // 归档不进统计
+    const vchs = getVouchers().filter((x) => !isArchived(x));
+    const kgsAll = getKnowledge();
+    const kgs = kgsAll.filter((x) => !isArchived(x)); // 累计投入/活跃数按未归档口径；总数用 kgsAll
     const myCards = getMyCards();
     const idx = buildIndexes();
     const now2 = new Date();
@@ -2041,7 +2077,7 @@ async function handle(method, pathname, url, body, req) {
     return json({
       membership: { count: memCount, balance: A.round2(memBalance) },
       voucher: { count: voucherCount, remainingCount: voucherRemainingCount, balance: A.round2(voucherBalance) },
-      knowledge: { count: kgs.length, totalSpend: A.round2(kgTotal), activeCount: kgActive },
+      knowledge: { count: kgsAll.length, totalSpend: A.round2(kgTotal), activeCount: kgActive },
       benefit: { used: benUsed, total: benTotal, redemptionRate },
       structure,
     });
@@ -2050,17 +2086,18 @@ async function handle(method, pathname, url, body, req) {
   if (pathname === '/api/assets/feed' && method === 'GET') {
     const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || 50));
     const items = [];
-    for (const m of getMemberships()) {
+    const isActive = (x) => !isArchived(x); // 归档项不进动态
+    for (const m of getMemberships().filter(isActive)) {
       for (const t of m.transactions || []) {
         items.push({ date: t.date, createdAt: t.createdAt, kind: 'membership', title: t.note || (t.kind === 'topup' ? '充值' : '消费'), sub: m.name, amount: t.kind === 'topup' ? Number(t.amount) || 0 : -(Number(t.amount) || 0) });
       }
     }
-    for (const v of getVouchers()) {
+    for (const v of getVouchers().filter(isActive)) {
       for (const t of v.transactions || []) {
         items.push({ date: t.date, createdAt: t.createdAt, kind: 'voucher', title: t.note || (t.kind === 'topup' ? '充值' : '核销'), sub: (v.brand ? v.brand + ' · ' : '') + v.name, amount: t.kind === 'topup' ? Number(t.amount) || 0 : 0 });
       }
     }
-    for (const k of getKnowledge()) {
+    for (const k of getKnowledge().filter(isActive)) {
       for (const u of k.useLog || []) {
         items.push({ date: u.date, createdAt: u.createdAt, kind: 'knowledge', title: u.note || '使用', sub: k.title, amount: 0 });
       }
@@ -2083,6 +2120,7 @@ async function handle(method, pathname, url, body, req) {
     const out = [];
     const scan = (list, kind, label) => {
       for (const it of list || []) {
+        if (it && it.archived === true) continue; // 归档项不进临期清单
         const left = A.daysLeftOf(it.expiry, now2);
         if (left == null || left < 0 || left > days) continue;
         out.push({

@@ -94,6 +94,10 @@ function normalizeMembership(m, existing) {
     expiry: m.expiry !== undefined ? dateOrNull(m.expiry) : (base.expiry || ''),
     note: String(m.note == null ? (base.note || '') : m.note).trim(),
     createdAt: base.createdAt || m.createdAt || nowIso(),
+    // 归档态（P0-2）：=== true 严格等值——手改数据里的 "true"/1 视为未归档，防字符串真值误隐藏；
+    // 编辑表单（PUT）不传归档字段时走 base 回填，归档态不被静默清空
+    archived: (m.archived !== undefined ? m.archived : base.archived) === true,
+    archivedAt: m.archivedAt !== undefined ? String(m.archivedAt || '') : base.archivedAt || '',
   };
   // 流水：传入即整体替换（编辑场景），否则保留旧流水；单条仍归一化
   const txns = m.transactions !== undefined ? m.transactions : base.transactions;
@@ -121,6 +125,9 @@ function normalizeVoucher(v, existing) {
     scope: String(v.scope == null ? (base.scope || '') : v.scope).trim(),
     note: String(v.note == null ? (base.note || '') : v.note).trim(),
     createdAt: base.createdAt || v.createdAt || nowIso(),
+    // 归档态（P0-2）：语义与 normalizeMembership 一致（严格等值 + base 回填）
+    archived: (v.archived !== undefined ? v.archived : base.archived) === true,
+    archivedAt: v.archivedAt !== undefined ? String(v.archivedAt || '') : base.archivedAt || '',
   };
   const txns = v.transactions !== undefined ? v.transactions : base.transactions;
   out.transactions = Array.isArray(txns) ? txns.map(normalizeTxn) : [];
@@ -174,6 +181,9 @@ function normalizeKnowledge(k, existing) {
     note: String(k.note == null ? (base.note || '') : k.note).trim(),
     remindRenew: k.remindRenew != null ? !!k.remindRenew : !!base.remindRenew,
     createdAt: base.createdAt || k.createdAt || nowIso(),
+    // 归档态（P0-2）：lifetime 终身资源同样允许归档（决策 1——可把不想计入投入的终身资源收起）
+    archived: (k.archived !== undefined ? k.archived : base.archived) === true,
+    archivedAt: k.archivedAt !== undefined ? String(k.archivedAt || '') : base.archivedAt || '',
   };
   const arrOf = (val, dft) => {
     if (val !== undefined) {
@@ -230,6 +240,7 @@ function collectAssetExpiry(data, cfg, now) {
   if (days <= 0) return items;
   const scan = (list, label, kindOf) => {
     for (const it of list || []) {
+      if (it && it.archived === true) continue; // B1 不再提醒：归档项不进临期扫描
       const left = daysLeftOf(it.expiry, now);
       if (left == null || left < 0 || left > days) continue;
       items.push({

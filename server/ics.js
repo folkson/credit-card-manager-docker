@@ -204,7 +204,7 @@ function collectEvents(computed, bills, now, assetData) {
   if (assetData && typeof assetData === 'object') {
     const scanAssets = (list, kind, label) => {
       for (const it of list || []) {
-        if (!it || !it.expiry) continue; // 无到期日（包括空串）不生成事件
+        if (!it || it.archived === true || !it.expiry) continue; // 归档项或无到期日（包括空串）不生成事件
         const nm = it.name || it.title || '未命名';
         const sub = it.brand || it.platform || '';
         // 剩余量：membership/voucher 按类型口径；knowledge 不展示

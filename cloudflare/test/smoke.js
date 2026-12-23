@@ -125,6 +125,72 @@ async function main() {
   r = await routes.handle('DELETE', '/api/cards/' + cardId, url('/api/cards/' + cardId), {}, req);
   ok(r.body.ok === true, 'DELETE /api/cards/:id');
 
+  // ---- 归档（v1.3.0）：routes 内联调用，验证 Workers 版归档链路 ----
+  console.log('== 3.5 归档四层过滤 ==');
+  r = await routes.handle('POST', '/api/memberships', url('/api/memberships'), { name: '归档测试会员', category: 'video', mode: 'amount', balance: 500, expiry: U.todayStr() }, req);
+  ok(r.status === 201 && r.body.id, 'POST /api/memberships 创建（待归档）');
+  const archMem = r.body.id;
+  r = await routes.handle('POST', '/api/vouchers', url('/api/vouchers'), { brand: '归档商家', name: '归档测试券', type: 'coupon', totalUses: 3, expiry: U.todayStr() }, req);
+  ok(r.status === 201 && r.body.id, 'POST /api/vouchers 创建（待归档）');
+  const archVou = r.body.id;
+  r = await routes.handle('POST', '/api/knowledge', url('/api/knowledge'), { title: '归档测试资源', platform: '测试', resourceType: 'membership', category: 'subscription', cycle: 'yearly', price: 199, expiry: U.todayStr() }, req);
+  ok(r.status === 201 && r.body.id, 'POST /api/knowledge 创建（待归档）');
+  const archKg = r.body.id;
+
+  // 归档前基线
+  r = await routes.handle('GET', '/api/assets/stats', url('/api/assets/stats'), {}, req);
+  const preBalance = r.body.membership.balance;
+  r = await routes.handle('GET', '/api/assets/expiring', url('/api/assets/expiring?days=365'), {}, req);
+  ok((r.body || []).some((x) => x.id === archMem), '归档前 expiring 可见');
+
+  // 归档 + 幂等
+  r = await routes.handle('POST', '/api/memberships/' + archMem + '/archive', url('/api/memberships/' + archMem + '/archive'), {}, req);
+  ok(r.status === 200 && r.body.archived === true && !!r.body.archivedAt, '会员卡归档');
+  const memArchAt = r.body.archivedAt;
+  r = await routes.handle('POST', '/api/memberships/' + archMem + '/archive', url('/api/memberships/' + archMem + '/archive'), {}, req);
+  ok(r.status === 200 && r.body.archivedAt === memArchAt, '重复归档幂等');
+  r = await routes.handle('POST', '/api/vouchers/' + archVou + '/archive', url('/api/vouchers/' + archVou + '/archive'), {}, req);
+  ok(r.status === 200 && r.body.archived === true, '券归档');
+  r = await routes.handle('POST', '/api/knowledge/' + archKg + '/archive', url('/api/knowledge/' + archKg + '/archive'), {}, req);
+  ok(r.status === 200 && r.body.archived === true, '知识库归档');
+
+  // 列表分流
+  r = await routes.handle('GET', '/api/memberships', url('/api/memberships?archived=1'), {}, req);
+  ok((r.body || []).length === 1 && r.body[0].id === archMem, 'memberships?archived=1 分流');
+  r = await routes.handle('GET', '/api/memberships', url('/api/memberships'), {}, req);
+  ok(!(r.body || []).some((x) => x.id === archMem), '默认列表不含归档');
+
+  // 写防护
+  r = await routes.handle('POST', '/api/memberships/' + archMem + '/txn', url('/api/memberships/' + archMem + '/txn'), { kind: 'consume', amount: 10 }, req);
+  ok(r.status === 400 && /归档/.test(r.body.error || ''), '归档会员卡 txn 被拦');
+  r = await routes.handle('POST', '/api/vouchers/' + archVou + '/use', url('/api/vouchers/' + archVou + '/use'), {}, req);
+  ok(r.status === 400 && /归档/.test(r.body.error || ''), '归档券核销被拦');
+  r = await routes.handle('POST', '/api/vouchers/' + archVou + '/topup', url('/api/vouchers/' + archVou + '/topup'), { kind: 'topup', amount: 10 }, req);
+  ok(r.status === 400 && /归档/.test(r.body.error || ''), '归档券充值被拦');
+  r = await routes.handle('POST', '/api/knowledge/' + archKg + '/use', url('/api/knowledge/' + archKg + '/use'), {}, req);
+  ok(r.status === 400 && /归档/.test(r.body.error || ''), '归档资源 use 被拦');
+  r = await routes.handle('POST', '/api/knowledge/' + archKg + '/history', url('/api/knowledge/' + archKg + '/history'), { type: 'renew', amount: 99 }, req);
+  ok(r.status === 400 && /归档/.test(r.body.error || ''), '归档资源 history 被拦');
+
+  // 统计/动态/临期过滤
+  r = await routes.handle('GET', '/api/assets/stats', url('/api/assets/stats'), {}, req);
+  ok(r.body.membership.balance === preBalance - 500, '归档后 stats 余额剔除归档卡');
+  r = await routes.handle('GET', '/api/assets/expiring', url('/api/assets/expiring?days=365'), {}, req);
+  ok(!(r.body || []).some((x) => x.id === archMem || x.id === archVou || x.id === archKg), '归档项不进临期清单');
+  r = await routes.handle('GET', '/api/assets/feed', url('/api/assets/feed?limit=200'), {}, req);
+  ok(!(r.body || []).some((x) => (x.sub || '').includes('归档')), '归档项不进动态流');
+  // 日历
+  r = await routes.handle('GET', '/api/calendar.ics', url('/api/calendar.ics'), {}, req);
+  ok(!r.ics.includes('归档测试'), '归档项不进日历');
+
+  // 恢复
+  r = await routes.handle('POST', '/api/memberships/' + archMem + '/unarchive', url('/api/memberships/' + archMem + '/unarchive'), {}, req);
+  ok(r.status === 200 && r.body.archived === false && r.body.archivedAt === '', '会员卡恢复');
+  r = await routes.handle('GET', '/api/assets/stats', url('/api/assets/stats'), {}, req);
+  ok(r.body.membership.balance === preBalance, '恢复后 stats 回归');
+  r = await routes.handle('POST', '/api/memberships/' + archMem + '/txn', url('/api/memberships/' + archMem + '/txn'), { kind: 'consume', amount: 10 }, req);
+  ok(r.status === 201 && r.body.balance === 490, '恢复后 txn 可写');
+
   console.log('== 4. 无参 new Date 残留检查 ==');
   for (const f of fs.readdirSync(ROOT + '/vendored')) {
     const src = fs.readFileSync(ROOT + '/vendored/' + f, 'utf8');

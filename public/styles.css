@@ -464,7 +464,241 @@ input, select, textarea { font-family: inherit; font-size: 14px; }
   .brand-sub { display: none; }
 }
 @media (max-width: 560px) {
-  .stats { grid-template-columns: 1fr; }
+  /* 统计卡在手机上保留两列（单列会让 4 张卡占满首屏），字号由 ≤768 断点压缩 */
   .form-grid { grid-template-columns: 1fr; }
   .info-grid { grid-template-columns: 1fr; }
+}
+
+/* ============ 已归档视图（P1-1 视觉弱化）============ */
+/* 灰底 + 去饱和 + 半透明：与主列表区分；hover 不再变色（.card-row 默认 hover 规则被覆盖） */
+.card-row.archived { opacity: .55; filter: saturate(.4); background: var(--surface-2); }
+.card-row.archived:hover { background: var(--surface-2); }
+
+/* ============ 工具栏分段切换（未归档 | 已归档 (N)）============ */
+.seg-toggle { display: inline-flex; }
+.seg-toggle .btn:first-child { border-radius: 8px 0 0 8px; }
+.seg-toggle .btn:last-child { border-radius: 0 8px 8px 0; }
+.seg-toggle .btn + .btn { margin-left: -1px; } /* 相邻边框贴合 */
+
+/* ============================================================
+ * 移动端适配
+ *   主断点 ≤768px（手机 / 小尺寸平板竖屏），补充 ≤480px（小屏手机）
+ *   所有规则仅在此之前断点内生效 —— 桌面端（≥1024px）视觉零变化
+ *   适配目标：360 / 375 / 390 / 430 / 768 宽度，无横向溢出
+ * ============================================================ */
+@media (max-width: 768px) {
+
+  /* ---------- 顶栏：两行（品牌 + 3 按钮 / 5 个导航横滑） ----------
+   * 56px 单行在 375px 下必然溢出（5 个导航 + 3 个按钮放不下），
+   * 改两行后第一行仍是品牌与操作按钮，第二行导航横向滑动，永不换行错位。 */
+  .topbar {
+    flex-wrap: wrap;
+    align-content: center;
+    height: auto;
+    min-height: 56px;
+    padding-top: calc(2px + env(safe-area-inset-top, 0px));
+    padding-right: 12px;
+    padding-bottom: 2px;
+    padding-left: 12px;
+    gap: 2px 6px;
+  }
+  .brand { order: 1; margin-right: auto; gap: 6px; }
+  .brand-name { font-size: 17px; }
+  .theme-toggle {
+    order: 2;
+    width: 40px; height: 40px;
+    font-size: 17px;
+    flex: 0 0 auto;
+  }
+  .nav {
+    order: 3;
+    flex: 1 0 100%;
+    margin-left: 0;
+    gap: 2px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+    scrollbar-width: none;
+  }
+  .nav::-webkit-scrollbar { display: none; }
+  .nav-item {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    min-height: 40px;
+    padding: 8px 12px;
+    white-space: nowrap;
+  }
+
+  /* ---------- 页面容器与页脚 ---------- */
+  .app { padding: 14px 14px 18px; }
+  .footer { padding: 0 14px calc(20px + env(safe-area-inset-bottom, 0px)); }
+  .page-title { font-size: 18px; }
+  .page-desc { font-size: 12px; margin-bottom: 14px; }
+  body { min-height: 100vh; }
+  @supports (min-height: 100dvh) { body { min-height: 100dvh; } }
+
+  /* ---------- 统计卡：保留两列，压缩内边距与字号 ---------- */
+  .stats { gap: 10px; margin-bottom: 14px; }
+  .stat-card { padding: 12px; }
+  .stat-label { font-size: 11px; margin-bottom: 4px; }
+  .stat-value { font-size: 19px; }
+  .stat-sub { font-size: 11px; margin-top: 3px; }
+
+  /* ---------- 工具栏：允许换行，禁横向溢出 ---------- */
+  .toolbar { flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+  .toolbar .spacer { display: none; }
+  .toolbar > span { flex: 1 0 100%; }
+  .toolbar .btn { flex: 0 0 auto; }
+  .toolbar .filter-select { flex: 1 1 auto; min-width: 0; max-width: 100%; }
+  .seg-toggle { flex: 0 0 auto; }
+
+  /* ---------- 触控目标：主按钮 44px，次级 40px ---------- */
+  .btn { min-height: 44px; padding: 10px 14px; font-size: 14px; }
+  .btn.small { min-height: 40px; padding: 8px 12px; font-size: 13px; }
+  .btn.icon { min-width: 40px; min-height: 40px; padding: 0 8px; }
+  .link-btn { padding: 9px 10px; font-size: 13px; }
+  .drawer-close, .modal-close { width: 40px; height: 40px; font-size: 16px; }
+  /* openModal() 只给 .modal-wrap 加 show，.modal 自身永远拿不到 .show，
+     上面 .modal.show 是死选择器，弹窗会永久停在 scale(.96)。
+     后果：上一行定的 40px 关闭钮被压成 38.4px，破了触屏 40px 下限，
+     弹窗宽度也少 4%（359 → 345）。
+     只在本断点内修：桌面的 .modal-close 是 30px，没有 40px 诉求，
+     scale(.96) 在那边只是 4% 视觉缩水，属既有观感、不属本次范围，保持原样。
+     命中后仍走 .modal 上的 transform 过渡，开启动画不受影响。 */
+  .modal-wrap.show .modal { transform: scale(1); }
+  .slider-toggle { min-height: 40px; }
+  .pick-card, .pick-bank-header { min-height: 44px; }
+  .record-group-header { min-height: 40px; flex-wrap: wrap; }
+  .stat-chip { padding: 6px 10px; }
+
+  /* ---------- 输入控件字号 ≥16px：避免 iOS 聚焦时自动放大页面 ---------- */
+  input, select, textarea, .filter-select { font-size: 16px; }
+  .field input, .field select, .field textarea { padding: 9px 10px; }
+  .search-box input { padding: 10px 12px; }
+
+  /* ---------- 表格：局部横向滚动（整页不横向滚动） ----------
+   * .table-scroll 是 JS 渲染时统一给 13 个 <table> 套的滚动容器；
+   * 桌面端该 div 无任何样式，等价于不存在，所以桌面视觉零变化。 */
+  .table-scroll {
+    overflow-x: auto;
+    /* overflow-y 必须显式 clip：只写 overflow-x:auto 时 overflow-y 会被计算成 auto，
+       容器自身变成「就近滚动端口」，导致 .scroll-y 内的表头 sticky 失效 */
+    overflow-y: clip;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+    scrollbar-width: thin;
+    max-width: 100%;
+  }
+  /* 右侧内阴影：暗示「右边还有内容可滑」。只在 JS 判定确实溢出（.is-scrollable）时才画，
+     否则不需要横滑的表格也会出现阴影，等于给用户一个假提示 */
+  .table-scroll.is-scrollable {
+    box-shadow: inset -10px 0 10px -10px rgba(15, 18, 22, .3);
+  }
+  [data-theme="dark"] .table-scroll.is-scrollable {
+    box-shadow: inset -10px 0 10px -10px rgba(0, 0, 0, .75);
+  }
+  /* 表格按内容自然宽度铺开（不足一屏时撑满一屏），避免窄列把「2025-11-23」折成两行；
+     长文本列（备注 / 说明 / 政策）单独封顶 240px，否则一条长备注能把表拉成好几屏宽 */
+  .table-scroll > table { min-width: 100%; width: max-content; }
+  .record-table td { max-width: 240px; }
+  .record-table th { white-space: nowrap; }
+  .record-table td:first-child,
+  .record-table td.amount,
+  .record-table td .badge { white-space: nowrap; }
+  /* 9 列的卡种库表格兜底最小宽度，保证列不被压扁 */
+  .table-scroll > .db-table { min-width: 880px; }
+
+  /* ---------- 持卡行 / 资产行：三段式（名称 / 刷免进度 / 徽章+操作） ---------- */
+  .card-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "name   name"
+      "waiver waiver"
+      "fee    action";
+    gap: 6px 10px;
+    padding: 12px 14px;
+  }
+  .card-row > div:first-child { grid-area: name; min-width: 0; }
+  .card-row .waiver-cell { grid-area: waiver; min-width: 0; }
+  .card-row .fee-cell { grid-area: fee; text-align: left; min-width: 0; }
+  .card-row > div:last-child { grid-area: action; justify-self: end; }
+  .card-name { font-size: 15px; }
+
+  /* ---------- 银行 / 商家分组头：允许换行，箭头按钮给足触控面积 ---------- */
+  .bank-header { flex-wrap: wrap; gap: 6px 8px; padding: 10px 12px; min-height: 44px; }
+  .bank-name { font-size: 14px; }
+  .bank-actions .btn { min-width: 40px; min-height: 40px; }
+  .bank-actions { margin-left: auto; }
+
+  /* ---------- 弹窗 / 抽屉：近全屏 + 安全区 ---------- */
+  .modal-wrap { padding: 10px; }
+  .modal, .modal.wide { width: 100%; max-height: calc(100vh - 20px); }
+  @supports (max-height: 100dvh) {
+    .modal, .modal.wide { max-height: calc(100dvh - 20px); }
+  }
+  .modal-header { padding: 14px 16px 10px; }
+  .modal-title { font-size: 15px; }
+  .modal-body { padding: 14px 16px; }
+  .modal-footer {
+    flex-wrap: wrap;
+    padding: 10px 16px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+  .modal-footer .btn { flex: 1 1 auto; justify-content: center; }
+  .drawer { width: 100vw; max-width: 100vw; }
+  .drawer-header { padding: 14px 16px 12px; }
+  .drawer-title { font-size: 16px; }
+  .drawer-body { padding: 14px 16px calc(24px + env(safe-area-inset-bottom, 0px)); }
+  .drawer-section { margin-bottom: 18px; }
+  .scroll-y { max-height: 60vh; padding: 4px 6px; }
+  @supports (max-height: 100dvh) { .scroll-y { max-height: 58dvh; } }
+  .pick-list { max-height: 42vh; }
+
+  /* ---------- 权益编辑行：6 列 → 2 列（避免输入框挤成一条线） ---------- */
+  .benefit-row { grid-template-columns: 1fr 1fr 40px; gap: 6px; }
+  .benefit-row .remove-btn { height: 40px; }
+  .benefit-block .b-actions { flex-wrap: wrap; }
+
+  /* ---------- Toast：避开两行顶栏，宽度不超出屏幕 ---------- */
+  #toast-root {
+    top: calc(90px + env(safe-area-inset-top, 0px));
+    max-width: calc(100vw - 24px);
+  }
+  .toast { max-width: 100%; }
+
+  /* ---------- 长文本（卡名 / 备注 / 说明）不撑破布局 ---------- */
+  .card-name, .card-sub, .page-desc, .info-item .v, .drawer-title,
+  .drawer-sub, .modal-title, .b-name, .nh-title, .bill-hint,
+  .db-benefits, .bank-name, .stat-sub, .empty-tip {
+    overflow-wrap: anywhere;
+  }
+}
+
+/* ============================================================
+ * 小屏手机补充断点（≤480px）：iPhone SE / 安卓 360-430
+ * ============================================================ */
+@media (max-width: 480px) {
+  .app { padding: 12px 12px 16px; }
+  .footer { padding: 0 12px calc(18px + env(safe-area-inset-bottom, 0px)); }
+  .page-title { font-size: 17px; }
+  .brand-name { font-size: 16px; }
+  .nav-item { padding: 8px 10px; font-size: 13px; }
+  .stat-card { padding: 10px; }
+  .stat-value { font-size: 17px; }
+  .stat-sub { font-size: 10.5px; }
+  .card-row { padding: 11px 12px; }
+  .modal-wrap { padding: 8px; }
+  .modal, .modal.wide {
+    border-radius: 10px;
+    max-height: calc(100vh - 16px);
+  }
+  @supports (max-height: 100dvh) {
+    .modal, .modal.wide { max-height: calc(100dvh - 16px); }
+  }
+  .modal-header { padding-top: calc(12px + env(safe-area-inset-top, 0px)); }
+  .modal-body { padding: 12px 14px; }
+  .drawer-header { padding-top: calc(12px + env(safe-area-inset-top, 0px)); }
+  .drawer-body { padding: 12px 14px calc(22px + env(safe-area-inset-bottom, 0px)); }
+  #toast-root { top: calc(88px + env(safe-area-inset-top, 0px)); }
 }

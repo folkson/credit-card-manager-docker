@@ -172,6 +172,79 @@ async function main() {
   const dk = (r.body || []).find((x) => x.id === 'dirty-kg');
   check('兜底数组已写入', dk && Array.isArray(dk.useLog) && dk.useLog.length === 1 && Array.isArray(dk.history) && dk.history.length === 1, JSON.stringify(dk && { u: dk.useLog && dk.useLog.length, h: dk.history && dk.history.length }));
 
+  // ---------- 归档（v1.3.0）----------
+  console.log('\n== archived ==');
+  // 三类资产各造一条带到期日的记录，验证归档四层过滤：列表分流/写防护/统计过滤/提醒扫描
+  r = await api('POST', '/api/memberships', { name: '归档测试会员', category: 'video', mode: 'amount', balance: 500, expiry: U.todayStr() }, token);
+  const archMem = r.body.id;
+  r = await api('POST', '/api/vouchers', { brand: '归档测试商家', name: '归档测试券', type: 'coupon', totalUses: 3, expiry: U.todayStr() }, token);
+  const archVou = r.body.id;
+  r = await api('POST', '/api/knowledge', { title: '归档测试资源', platform: '测试平台', resourceType: 'membership', category: 'subscription', cycle: 'yearly', price: 199, expiry: U.todayStr() }, token);
+  const archKg = r.body.id;
+
+  // 归档前基线：stats 与 expiring 都能看到
+  r = await api('GET', '/api/assets/stats', undefined, token);
+  check('归档前 stats 可见', r.body.membership.balance >= 570, 'balance=' + r.body.membership.balance);
+  r = await api('GET', '/api/assets/expiring?days=365', undefined, token);
+  check('归档前 expiring 含归档测试项', (r.body || []).some((x) => x.id === archMem), 'len=' + (r.body || []).length);
+
+  // 1. 幂等归档
+  r = await api('POST', '/api/memberships/' + archMem + '/archive', {}, token);
+  check('会员卡归档成功', r.status === 200 && r.body.archived === true && !!r.body.archivedAt, JSON.stringify(r.body).slice(0, 120));
+  const memArchAt = r.body.archivedAt;
+  r = await api('POST', '/api/memberships/' + archMem + '/archive', {}, token);
+  check('重复归档幂等（不重复写盘）', r.status === 200 && r.body.archivedAt === memArchAt, 'archivedAt=' + r.body.archivedAt);
+  r = await api('POST', '/api/vouchers/' + archVou + '/archive', {}, token);
+  check('券归档成功', r.status === 200 && r.body.archived === true, JSON.stringify(r.body).slice(0, 120));
+  r = await api('POST', '/api/knowledge/' + archKg + '/archive', {}, token);
+  check('知识库归档成功', r.status === 200 && r.body.archived === true, JSON.stringify(r.body).slice(0, 120));
+
+  // 2. 列表分流
+  r = await api('GET', '/api/memberships?archived=1', undefined, token);
+  check('memberships?archived=1 只返回已归档', (r.body || []).length === 1 && r.body[0].id === archMem, 'len=' + (r.body || []).length);
+  r = await api('GET', '/api/memberships', undefined, token);
+  check('默认列表不含归档', !(r.body || []).some((x) => x.id === archMem), 'len=' + (r.body).length);
+  r = await api('GET', '/api/knowledge?archived=1', undefined, token);
+  check('knowledge?archived=1 只返回已归档', (r.body || []).length === 1 && r.body[0].id === archKg, 'len=' + (r.body || []).length);
+
+  // 3. 写端点防护：五类写操作全被拦
+  r = await api('POST', '/api/memberships/' + archMem + '/txn', { kind: 'consume', amount: 10 }, token);
+  check('归档会员卡 txn 被拦', r.status === 400 && /归档/.test(r.body.error || ''), 'status=' + r.status + ' err=' + (r.body && r.body.error));
+  r = await api('POST', '/api/vouchers/' + archVou + '/use', {}, token);
+  check('归档券核销被拦', r.status === 400 && /归档/.test(r.body.error || ''), 'status=' + r.status);
+  r = await api('POST', '/api/vouchers/' + archVou + '/topup', { kind: 'topup', amount: 10 }, token);
+  check('归档券充值被拦', r.status === 400 && /归档/.test(r.body.error || ''), 'status=' + r.status);
+  r = await api('POST', '/api/knowledge/' + archKg + '/use', {}, token);
+  check('归档资源 use 被拦', r.status === 400 && /归档/.test(r.body.error || ''), 'status=' + r.runNo && r.status);
+  r = await api('POST', '/api/knowledge/' + archKg + '/history', { type: 'renew', amount: 99 }, token);
+  check('归档资源 history 被检查', r.status === 400, 'status=' + r.status);
+
+  // 3.5 PUT 主端点无写防护（bundle 同语义），但 normalize base 回填保留归档态
+  r = await api('PUT', '/api/memberships/' + archMem, { note: '编辑已归档项' }, token);
+  check('PUT 编辑保留归档态', r.status === 200 && r.body.archived === true && r.body.archivedAt === memArchAt, JSON.stringify(r.body).slice(0, 150));
+
+  // 4. 统计/动态/临期过滤
+  r = await api('GET', '/api/assets/stats', undefined, token);
+  check('归档后 stats 余额不含归档卡', r.body.membership.balance === 70, 'balance=' + r.body.membership.balance);
+  check('knowledge.count 用全量口径（含归档）', r.body.knowledge.count >= 2, 'count=' + r.body.knowledge.count);
+  r = await api('GET', '/api/assets/feed?limit=200', undefined, token);
+  check('归档项不进动态流', !(r.body || []).some((x) => (x.sub || '').includes('归档测试')), 'len=' + (r.body || []).length);
+  r = await api('GET', '/api/assets/expiring?days=365', undefined, token);
+  check('归档项不进临期清单', !(r.body || []).some((x) => x.id === archMem || x.id === archVou || x.id === archKg), 'len=' + (r.body || []).length);
+
+  // 5. 日历过滤：归档项不进 ICS
+  r = await fetch(BASE + '/api/calendar.ics');
+  const icsText = await r.text();
+  check('归档项不进日历', r.status === 200 && !icsText.includes('归档测试'), 'len=' + icsText.length);
+
+  // 6. 恢复：解除归档后一切回归
+  r = await api('POST', '/api/memberships/' + archMem + '/unarchive', {}, token);
+  check('会员卡恢复', r.status === 200 && r.body.archived === false && r.body.archivedAt === '', JSON.stringify(r.body).slice(0, 120));
+  r = await api('GET', '/api/assets/stats', undefined, token);
+  check('恢复后 stats 余额回归', r.body.membership.balance === 570, 'balance=' + r.body.membership.balance);
+  r = await api('POST', '/api/memberships/' + archMem + '/txn', { kind: 'consume', amount: 10 }, r.runNo ? token : token);
+  check('恢复后 txn 可写', r.status === 201 && r.body.balance === 490, JSON.stringify(r.body).slice(0, 120));
+
   // ---------- 清理 ----------
   console.log('\n== cleanup ==');
   r = await api('DELETE', '/api/knowledge/' + kgId, undefined, token);

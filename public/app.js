@@ -114,6 +114,51 @@ function toast(msg, type) {
   setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .3s'; setTimeout(() => el.remove(), 300); }, 2600);
 }
 
+// ---------- 表格横滑提示 ----------
+// 只有「确实需要横向滚动」的表格才加 .is-scrollable（CSS 用它画右侧阴影），
+// 否则连不需要横滑的表也显示阴影，就成了误导性的假提示。
+// ResizeObserver 负责后续尺寸变化（折叠分组展开、窗口缩放、横竖屏切换、抽屉滑入），
+// 异步渲染出来的表格（资产动态流 / 导入结果 / 三个资产抽屉）在各自渲染完成后补一次同步。
+let tableScrollRO = null;
+
+function paintTableScrollHint(el) {
+  // display:none（折叠分组 / 未展开的银行）时宽度为 0，展开后 ResizeObserver 会再回调一次
+  if (!el.clientWidth) { el.classList.remove('is-scrollable'); return; }
+  el.classList.toggle('is-scrollable', el.scrollWidth > el.clientWidth + 1);
+}
+
+function syncTableScrollHints(root) {
+  if (!tableScrollRO && typeof ResizeObserver === 'function') {
+    tableScrollRO = new ResizeObserver((entries) => {
+      for (const entry of entries) paintTableScrollHint(entry.target);
+    });
+  }
+  if (!tableScrollRO) {
+    // 环境无 ResizeObserver：退化为一次性判定，不影响功能，只是折叠展开后不重算
+    for (const el of (root || document).querySelectorAll('.table-scroll')) paintTableScrollHint(el);
+    return;
+  }
+  // 每轮先 disconnect 再全文重扫，一次性解决两个问题：
+  // ① 泄漏：render() 是 app.innerHTML 整块重写，上一轮 .table-scroll 已脱离文档，
+  //    但 ResizeObserver 对 target 持强引用，只 observe 不 unobserve 会让死节点
+  //    永久滞留（每次切页/刷新攒一批）。disconnect 清空后重建，注册数恒等于在册表格数。
+  // ② 空窗：部分调用点传的是局部 root（弹窗 body / 导入结果），若只 disconnect 不补扫，
+  //    页面其余表格会从观察集中掉出去，此后旋转屏幕或缩放窗口就不再重算，阴影状态变陈旧。
+  //    全文重扫保证「注册集合 == 当前文档在册表格」，局部 root 也天然包含在内。
+  tableScrollRO.disconnect();
+  for (const el of document.querySelectorAll('.table-scroll')) {
+    tableScrollRO.observe(el);
+    paintTableScrollHint(el);
+  }
+  // 兜底：root 若尚未插入文档（先渲染后挂载的调用点），全文扫描扫不到，单独补一次
+  if (root && root !== document && !document.contains(root)) {
+    for (const el of root.querySelectorAll('.table-scroll')) {
+      tableScrollRO.observe(el);
+      paintTableScrollHint(el);
+    }
+  }
+}
+
 // 提交锁：异步提交期间禁用按钮，防慢网络下双击重复提交
 // （消费/权益使用/会员与券的充值核销/新增持卡等端点非幂等，双击会双笔记账或双扣余额）
 async function submitLock(btn, fn) {
@@ -171,6 +216,14 @@ const state = {
   // 此前两页共用一个状态（靠 '__mem__' 哨兵区分），会员页选中的分类会串到知识库页
   // 造成「当前分类下没有资源」的假空态，且下拉框选中态永远回退到「全部分类」
   membershipCatFilter: 'all',
+  // 归档视图开关：三页独立，严禁共用——同 membershipCatFilter/knowledgeCatFilter 串台教训
+  archiveViewVouchers: false,
+  archiveViewMembers: false,
+  archiveViewKnowledge: false,
+  // 已归档列表缓存（GET ?archived=1，首次切换懒加载；null=未加载，[] =加载过且为空）
+  membershipsArchived: null,
+  vouchersArchived: null,
+  knowledgeArchived: null,
 };
 
 const CYCLE_BADGE = { '自然月': 'badge-blue', '自然年': 'badge-purple', '年费日': 'badge-orange' };
@@ -231,6 +284,8 @@ async function loadAll() {
   state.voucherBrands = assets.voucherBrands;
   state.knowledge = assets.knowledge;
   state.assetStats = assets.assetStats;
+  // 归档缓存随全量刷新失效（备份导入 replace 后防陈旧）：置回 null，下次切到已归档视图时懒加载重取
+  state.membershipsArchived = state.vouchersArchived = state.knowledgeArchived = null;
   // 数据已刷新：若开启了 gist 云同步，防抖后自动上传最新备份
   scheduleSyncPush();
   applyTheme(settings.theme || 'light');
@@ -278,6 +333,8 @@ function render() {
   else app.innerHTML = renderCardsDB();
   bindPageEvents();
   if (state.page === 'mycards') renderDrawer();
+  // 页面重绘后重新判定哪些表格真的需要横滑（卡种库/账单表此时才拿到真实宽度）
+  syncTableScrollHints();
 }
 
 function orderedBanks(banks) {
@@ -494,7 +551,7 @@ function renderCardsDB() {
       '<div class="bank-header" data-act="toggle-cardbank">' +
       '<span class="collapse-arrow">▾</span><span class="bank-name">' + esc(bank) + '</span>' +
       '<span class="bank-count">' + list.length + ' 张</span>' +
-      '</div><div class="bank-body"><table class="db-table"><thead><tr>' +
+      '</div><div class="bank-body"><div class="table-scroll"><table class="db-table"><thead><tr>' +
       '<th>卡片名称</th><th>卡组织</th><th>卡等级</th><th>起批额度</th><th>年费</th><th>免年费类型</th><th>免年费政策</th><th>主要权益</th><th>操作</th>' +
       '</tr></thead><tbody>';
     for (const c of list) {
@@ -512,7 +569,7 @@ function renderCardsDB() {
         '<button class="btn small danger" data-act="del-card-type">删除</button>' +
         '</td></tr>';
     }
-    html += '</tbody></table></div></div>';
+    html += '</tbody></table></div></div></div>';
   }
   return html;
 }
@@ -1122,9 +1179,10 @@ function renderMyCardsImportResult(r) {
   for (const s of r.skipped) rows.push('<tr><td>' + s.line + '</td><td>' + esc(s.name || '') + '</td><td style="color:#b8860b">跳过</td><td>' + esc(s.msg) + '</td></tr>');
   for (const e of r.errors) rows.push('<tr><td>' + e.line + '</td><td>' + esc(e.name || '') + '</td><td style="color:#c0392b">有误</td><td>' + esc(e.msg) + '</td></tr>');
   if (rows.length) {
-    detail = '<div style="margin-top:8px;max-height:200px;overflow:auto"><table class="record-table"><thead><tr><th>行号</th><th>卡片</th><th>结果</th><th>说明</th></tr></thead><tbody>' + rows.join('') + '</tbody></table></div>';
+    detail = '<div class="table-scroll" style="margin-top:8px;max-height:200px;overflow:auto"><table class="record-table"><thead><tr><th>行号</th><th>卡片</th><th>结果</th><th>说明</th></tr></thead><tbody>' + rows.join('') + '</tbody></table></div>';
   }
   $('#myimp-result').innerHTML = parts.join('') + detail;
+  syncTableScrollHints($('#myimp-result'));
 }
 
 function showFeeExpiring() {
@@ -1132,9 +1190,9 @@ function showFeeExpiring() {
   if (!list.length) return toast('30 天内没有需要缴费的卡');
   openModal(
     '<div class="modal-title">年费即将到期（30 天内需缴费）</div>',
-    '<table class="record-table"><thead><tr><th>卡片</th><th>银行</th><th>年费</th><th>剩余天数</th></tr></thead><tbody>' +
+    '<div class="table-scroll"><table class="record-table"><thead><tr><th>卡片</th><th>银行</th><th>年费</th><th>剩余天数</th></tr></thead><tbody>' +
     list.map((f) => '<tr><td>' + esc(f.name) + '</td><td>' + esc(f.bank) + '</td><td>' + fmtMoney(f.annualFee) + '</td><td style="color:var(--red);font-weight:700">' + f.feeDays + ' 天</td></tr>').join('') +
-    '</tbody></table>',
+    '</tbody></table></div>',
     '<button class="btn primary" data-close>关闭</button>'
   );
 }
@@ -1441,6 +1499,7 @@ function renderDrawer() {
     if (drawer.isConnected) drawer.classList.add('show');
   });
   bindDrawerEvents(m);
+  syncTableScrollHints(root);
 }
 
 function drawerHtml(m) {
@@ -1523,9 +1582,9 @@ function drawerHtml(m) {
     '<span class="count-topup">补录笔数 <input type="number" id="count-topup-input" min="1" step="1" placeholder="笔数"> <button class="btn small" data-act="count-topup">保存</button></span>' +
     '</div>' +
     (m.recent.length
-      ? '<table class="record-table"><thead><tr><th>日期</th><th>渠道</th><th>分类</th><th>备注</th><th style="text-align:right">金额</th></tr></thead><tbody>' +
+      ? '<div class="table-scroll"><table class="record-table"><thead><tr><th>日期</th><th>渠道</th><th>分类</th><th>备注</th><th style="text-align:right">金额</th></tr></thead><tbody>' +
         m.recent.map((r) => '<tr><td>' + esc(r.date) + '</td><td>' + esc(r.channel) + '</td><td>' + esc(r.category) + '</td><td>' + esc(r.note || '') + '</td><td class="amount">' + fmtMoney(r.amount) + '</td></tr>').join('') +
-        '</tbody></table><div style="font-size:12px;color:var(--text-3);margin-top:4px">仅显示最近 5 条，更多见上方明细</div>'
+        '</tbody></table></div><div style="font-size:12px;color:var(--text-3);margin-top:4px">仅显示最近 5 条，更多见上方明细</div>'
       : '<div style="font-size:13px;color:var(--text-3)">暂无消费记录</div>') +
     '</div>' +
 
@@ -1561,12 +1620,12 @@ function groupBillsSectionHtml(m) {
     '提醒按组合并为 1 条（不再逐卡推送）。组内卡的最后还款日：' + esc((m.payment && m.payment.lastPayDate) || '—') + '</div>' +
     '<div class="chip-row">' + memberHtml + '</div>' +
     (rows.length
-      ? '<table class="record-table"><thead><tr><th>月份</th><th>合计应还</th><th>到期日</th><th>未还</th></tr></thead><tbody>' +
+      ? '<div class="table-scroll"><table class="record-table"><thead><tr><th>月份</th><th>合计应还</th><th>到期日</th><th>未还</th></tr></thead><tbody>' +
         rows.map((r) => '<tr><td>' + esc(r.month) + '</td>' +
           '<td class="amount">' + fmtMoney(r.total) + '</td>' +
           '<td>' + esc(r.dueDate || '—') + '</td>' +
           '<td>' + (r.unpaid ? '<span class="badge badge-red">' + r.unpaid + ' 笔</span>' : '<span class="badge badge-green">已还清</span>') + '</td></tr>').join('') +
-        '</tbody></table>'
+        '</tbody></table></div>'
       : '<div style="font-size:13px;color:var(--text-3)">组内暂无账单记录</div>') +
     '<div style="margin-top:10px;display:flex;gap:8px">' +
     '<button class="btn small" data-act="group-edit" data-gid="' + esc(m.billGroupId) + '">管理账单组</button>' +
@@ -1621,7 +1680,7 @@ function unpaidCount(m) {
 function billsHtml(m) {
   const list = myBills(m);
   if (!list.length) return '<div style="font-size:13px;color:var(--text-3)">暂无账单记录（点「生成本期账单」快速创建）</div>';
-  return '<table class="record-table"><thead><tr><th>月份</th><th>金额</th><th>到期日</th><th>状态</th><th>操作</th></tr></thead><tbody>' +
+  return '<div class="table-scroll"><table class="record-table"><thead><tr><th>月份</th><th>金额</th><th>到期日</th><th>状态</th><th>操作</th></tr></thead><tbody>' +
     list.map((b) => '<tr data-bill-id="' + b.id + '">' +
       '<td>' + esc(b.month) + '</td>' +
       '<td class="amount">' + fmtMoney(b.amount) + '</td>' +
@@ -1631,7 +1690,7 @@ function billsHtml(m) {
       '<td><button class="btn small" data-act="bill-toggle">' + (b.paid === '已还' ? '标记未还' : '标记已还') + '</button> ' +
       '<button class="btn small" data-act="bill-edit">编辑</button> ' +
       '<button class="btn small danger" data-act="bill-del">删除</button></td></tr>').join('') +
-    '</tbody></table>';
+    '</tbody></table></div>';
 }
 
 async function openBillModal(m, bill) {
@@ -1853,6 +1912,8 @@ function openModal(titleHtml, bodyHtml, footerHtml) {
   wrap.addEventListener('click', (e) => {
     if (e.target === wrap || e.target.closest('[data-close]')) closeModal();
   });
+  // 弹窗内的表格（年费到期 / 消费明细 / 权益历史）拿到宽度后再判定横滑阴影
+  syncTableScrollHints(root);
   return $('#modal');
 }
 
@@ -2272,11 +2333,11 @@ function groupHtml(title, list, canDelete) {
 }
 
 function recordsTable(recs, canDelete) {
-  return '<table class="record-table"><thead><tr><th>日期</th><th>渠道</th><th>分类</th><th>备注</th><th style="text-align:right">金额</th>' + (canDelete ? '<th></th>' : '') + '</tr></thead><tbody>' +
+  return '<div class="table-scroll"><table class="record-table"><thead><tr><th>日期</th><th>渠道</th><th>分类</th><th>备注</th><th style="text-align:right">金额</th>' + (canDelete ? '<th></th>' : '') + '</tr></thead><tbody>' +
     recs.map((r) => '<tr><td>' + esc(r.date) + '</td><td>' + esc(r.channel) + '</td><td>' + esc(r.category) + '</td><td>' + esc(r.note || '') + '</td><td class="amount">' + fmtMoney(r.amount) + '</td>' +
       (canDelete ? '<td class="row-del"><button class="link-btn danger" data-cons-del="' + esc(r.id) + '" title="删除这条记录">删</button></td>' : '') +
       '</tr>').join('') +
-    '</tbody></table>';
+    '</tbody></table></div>';
 }
 
 function bindRecordDelete(root, myCardId) {
@@ -2343,9 +2404,9 @@ async function openBenefitHistoryModal(m, idx) {
         '<div class="record-group"><div class="record-group-header" data-toggle>' +
         '<span class="collapse-arrow">▾</span>周期 ' + esc(g.key) +
         '<span class="count">已用 ' + g.used + ' 次</span></div>' +
-        '<div class="record-group-body"><table class="record-table"><thead><tr><th>日期</th><th>说明</th></tr></thead><tbody>' +
+        '<div class="record-group-body"><div class="table-scroll"><table class="record-table"><thead><tr><th>日期</th><th>说明</th></tr></thead><tbody>' +
         g.records.map((r) => '<tr><td>' + esc(r.date) + '</td><td>' + esc(r.note || '') + '</td></tr>').join('') +
-        '</tbody></table></div></div>').join('')
+        '</tbody></table></div></div></div>').join('')
     : '<div class="empty-tip">暂无历史记录</div>';
   openModal('<div class="modal-title">历史记录 — ' + esc(b.name) + '（' + esc(b.resetCycle) + '重置）</div>',
     '<div class="scroll-y">' + body + '</div>',
@@ -2471,7 +2532,9 @@ function emptyBox(msg) { return '<div class="empty-tip">' + msg + '</div>'; }
 const VOU_TYPE_BADGE = { coupon: 'badge-blue', storedcard: 'badge-gold', fullred: 'badge-purple' };
 
 function renderVouchers() {
-  const list = state.vouchers || [];
+  const av = state.archiveViewVouchers; // 双视图开关：true=已归档视图
+  const list = av ? (state.vouchersArchived || []) : (state.vouchers || []);
+  const archivedCount = (state.vouchersArchived || []).length;
   const brands = state.voucherBrands || [];
   const typeCount = { all: list.length, coupon: 0, storedcard: 0, fullred: 0 };
   for (const v of list) if (typeCount[v.type] != null) typeCount[v.type]++;
@@ -2479,22 +2542,34 @@ function renderVouchers() {
     '<div class="page-title">卡 / 票</div>' +
     '<div class="page-desc">优惠券、储值卡、满减券统一管理，支持核销、回退与余额充值</div>' +
     '<div class="toolbar">' +
-    '<button class="btn primary" id="btn-vou-add">＋ 添加卡/票</button>' +
-    '<button class="btn" id="btn-brand-add">商家管理</button>' +
+    // 已归档视图隐藏添加/商家管理（决策 8），避免语义混乱
+    (av ? '' : '<button class="btn primary" id="btn-vou-add">＋ 添加卡/票</button>' +
+    '<button class="btn" id="btn-brand-add">商家管理</button>') +
     '<div class="spacer"></div>' +
-    '<select id="vou-type-filter" class="filter-select">' +
+    '<div class="seg-toggle">' +
+    '<button class="btn small' + (av ? '' : ' primary') + '" id="btn-vou-view-active">未归档</button>' +
+    '<button class="btn small' + (av ? ' primary' : '') + '" id="btn-vou-view-archived">已归档' +
+    (archivedCount ? ' (' + archivedCount + ')' : '') + '</button>' +
+    '</div>' +
+    // 类型筛选只在未归档视图有意义
+    (av ? '' : '<select id="vou-type-filter" class="filter-select">' +
     option2('all', '全部（' + typeCount.all + '）', state.voucherTypeFilter) +
     option2('coupon', '优惠券（' + typeCount.coupon + '）', state.voucherTypeFilter) +
     option2('storedcard', '储值卡（' + typeCount.storedcard + '）', state.voucherTypeFilter) +
     option2('fullred', '满减券（' + typeCount.fullred + '）', state.voucherTypeFilter) +
-    '</select></div>';
+    '</select>') +
+    '</div>';
 
-  if (!list.length) return html + emptyBox('还没有卡/票，点「添加卡/票」开始记录');
+  if (!list.length) {
+    if (av) return html + emptyBox('还没有已归档的卡/票');
+    if (archivedCount) return html + emptyBox('当前没有生效中的卡/票，已归档 ' + archivedCount + ' 项，切到「已归档」看看');
+    return html + emptyBox('还没有卡/票，点「添加卡/票」开始记录');
+  }
 
-  // 按商家分组（brand 为空归入「未指定商家」）
+  // 按商家分组（brand 为空归入「未指定商家」）；分组循环双视图共用，视觉弱化由 row class 承担
   const byBrand = {};
   for (const v of list) {
-    if (state.voucherTypeFilter !== 'all' && v.type !== state.voucherTypeFilter) continue;
+    if (!av && state.voucherTypeFilter !== 'all' && v.type !== state.voucherTypeFilter) continue;
     const key = v.brand || '未指定商家';
     if (!byBrand[key]) byBrand[key] = [];
     byBrand[key].push(v);
@@ -2510,7 +2585,8 @@ function renderVouchers() {
       '<span class="bank-actions" style="font-size:12px;color:var(--text-3)">' +
       esc(summarizeBrand(items)) + '</span></div>' +
       '<div class="bank-body">' +
-      items.map(voucherRowHtml).join('') +
+      // ⚠️ 箭头函数显式传 av：直接 map(voucherRowHtml) 会把 index 当第二参，第 2 行起误判归档样式
+      items.map((v) => voucherRowHtml(v, av)).join('') +
       '</div></div>';
   }
   return html;
@@ -2532,7 +2608,7 @@ function summarizeBrand(items) {
   return parts.join(' · ');
 }
 
-function voucherRowHtml(v) {
+function voucherRowHtml(v, archivedView) {
   const typeLabel = (v.typeLabel) || ({ coupon: '优惠券', storedcard: '储值卡', fullred: '满减券' }[v.type] || v.type);
   const badge = '<span class="badge ' + (VOU_TYPE_BADGE[v.type] || 'badge-default') + '">' + esc(typeLabel) + '</span>';
   let remainHtml = '';
@@ -2548,13 +2624,18 @@ function voucherRowHtml(v) {
   }
   const ruleHtml = v.type === 'fullred' ? '<div class="card-sub">满 ' + fmtMoney(v.threshold) + ' 减 ' + fmtMoney(v.discount) + '</div>' : '';
   const scopeHtml = v.scope ? '<div class="card-sub">适用：' + esc(v.scope) + '</div>' : '';
-  return '<div class="card-row" data-vou-id="' + esc(v.id) + '">' +
+  // 归档视图：灰底弱化 + 「归档于」日期；行内按钮 = 恢复(主操作)+详情，不放核销（P1-4 只读）
+  const archivedMeta = archivedView && v.archivedAt ? '<div class="card-sub">归档于 ' + esc(String(v.archivedAt).slice(0, 10)) + '</div>' : '';
+  const actionsHtml = archivedView
+    ? '<button class="btn small" data-act="vou-restore">恢复</button> <button class="btn small" data-act="vou-detail">详情</button>'
+    : '<button class="btn small" data-act="vou-use">核销</button> <button class="btn small" data-act="vou-detail">详情</button>';
+  return '<div class="card-row' + (archivedView ? ' archived' : '') + '" data-vou-id="' + esc(v.id) + '">' +
     '<div><div class="card-name">' + esc(v.name) + ' ' + badge + '</div>' +
     '<div class="card-sub">' + esc(v.brand || '未指定商家') + (v.note ? ' · ' + esc(v.note) : '') + '</div>' +
-    ruleHtml + scopeHtml + '</div>' +
+    ruleHtml + scopeHtml + archivedMeta + '</div>' +
     '<div>' + remainHtml + '</div>' +
     '<div class="fee-cell">' + daysBadge(v.expiry) + '</div>' +
-    '<div><button class="btn small" data-act="vou-use">核销</button> <button class="btn small" data-act="vou-detail">详情</button></div>' +
+    '<div>' + actionsHtml + '</div>' +
     '</div>';
 }
 
@@ -2597,7 +2678,8 @@ function voucherFormHtml(v) {
 }
 
 function openVoucherModal(id) {
-  const editing = id ? (state.vouchers || []).find((x) => x.id === id) : null;
+  // 编辑已归档项时主列表里没有该对象——数据源补上归档缓存（PUT 走 base 回填不丢归档态）
+  const editing = id ? (state.vouchers || []).concat(state.vouchersArchived || []).find((x) => x.id === id) : null;
   if (id && !editing) return toast('卡/票不存在或已被删除', 'error');
   openModal('<div class="modal-title">' + (editing ? '编辑卡/票' : '添加卡/票') + '</div>', voucherFormHtml(editing),
     '<button class="btn" data-close>取消</button><button class="btn primary" id="btn-vou-save">保存</button>');
@@ -2711,10 +2793,12 @@ function openVoucherTopupModal(id) {
   }));
 }
 
-// 卡/票详情抽屉（流水 + 编辑 + 删除）
+// 卡/票详情抽屉（流水 + 编辑 + 删除 + 归档入口）
 function openVoucherDetail(id) {
-  const v = (state.vouchers || []).find((x) => x.id === id);
+  // 数据源必须包含归档缓存：已归档视图点详情时主列表里没有该对象
+  const v = (state.vouchers || []).concat(state.vouchersArchived || []).find((x) => x.id === id);
   if (!v) return;
+  const archived = v.archived === true;
   const root = $('#drawer-root');
   root.innerHTML = '<div class="overlay"></div><div class="drawer" id="drawer"></div>';
   const txns = (v.transactions || []).slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
@@ -2725,34 +2809,55 @@ function openVoucherDetail(id) {
   const info = v.mode === 'amount'
     ? infoItem('余额', fmtMoney(v.balance))
     : infoItem('剩余次数', Math.max(0, (Number(v.totalUses) || 0) - (Number(v.usedUses) || 0)) + ' / ' + v.totalUses);
+  // 归档态降级（决策 2/3）：隐藏核销/充值，新增「恢复」；保留编辑/删除与流水表
+  const detailActions = archived
+    ? '<button class="btn small primary" data-act="v-detail-restore">恢复</button>' +
+      '<button class="btn small" data-act="v-detail-edit">编辑</button>' +
+      '<button class="btn small danger" data-act="v-detail-del">删除</button>'
+    : '<button class="btn small primary" data-act="v-detail-use">核销</button>' +
+      (v.mode === 'amount' ? '<button class="btn small" data-act="v-detail-topup">充值</button>' : '') +
+      '<button class="btn small" data-act="v-detail-archive">归档</button>' +
+      '<button class="btn small" data-act="v-detail-edit">编辑</button>' +
+      '<button class="btn small danger" data-act="v-detail-del">删除</button>';
   $('#drawer', root).innerHTML =
     '<div class="drawer-header"><div class="drawer-title">' + esc(v.name) +
-    '<div class="drawer-sub">' + esc(v.brand || '未指定商家') + ' · ' + esc(v.typeLabel || v.type) + '</div></div>' +
+    '<div class="drawer-sub">' + esc(v.brand || '未指定商家') + ' · ' + esc(v.typeLabel || v.type) + (archived ? ' · <span class="badge badge-default">已归档</span>' : '') + '</div></div>' +
     '<button class="drawer-close" data-act="close">✕</button></div>' +
     '<div class="drawer-body">' +
     '<div class="drawer-section"><h3>基础信息</h3><div class="info-grid">' +
     info + infoItem('有效期', v.expiry ? esc(v.expiry) + ' ' + daysBadge(v.expiry) : '长期有效') +
+    (archived && v.archivedAt ? infoItem('归档时间', esc(String(v.archivedAt).slice(0, 10))) : '') +
     (v.type === 'fullred' ? infoItem('满减规则', '满 ' + fmtMoney(v.threshold) + ' 减 ' + fmtMoney(v.discount)) : '') +
     (v.scope ? infoItem('适用范围', esc(v.scope)) : '') +
     (v.note ? infoItem('备注', esc(v.note)) : '') +
     '</div>' +
     '<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">' +
-    '<button class="btn small primary" data-act="v-detail-use">核销</button>' +
-    (v.mode === 'amount' ? '<button class="btn small" data-act="v-detail-topup">充值</button>' : '') +
-    '<button class="btn small" data-act="v-detail-edit">编辑</button>' +
-    '<button class="btn small danger" data-act="v-detail-del">删除</button>' +
+    detailActions +
     '</div></div>' +
     '<div class="drawer-section"><h3>流水记录（' + txns.length + '）</h3>' +
-    (txns.length ? '<table class="record-table"><thead><tr><th>日期</th><th>类型</th><th>数量</th><th>备注</th></tr></thead><tbody>' + rows + '</tbody></table>'
+    (txns.length ? '<div class="table-scroll"><table class="record-table"><thead><tr><th>日期</th><th>类型</th><th>数量</th><th>备注</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
       : '<div style="font-size:13px;color:var(--text-3)">暂无流水</div>') +
     '</div></div>';
   requestAnimationFrame(() => { $('.overlay', root).classList.add('show'); $('#drawer', root).classList.add('show'); });
+  syncTableScrollHints(root);
   const close = () => { root.innerHTML = ''; };
   $('.overlay', root).addEventListener('click', close);
   $('[data-act="close"]', root).addEventListener('click', close);
-  $('[data-act="v-detail-use"]', root).addEventListener('click', () => { close(); openVoucherUseModal(v.id); });
+  // 归档态隐藏了核销/充值按钮，无条件绑定会 TypeError 白屏——统一判空
+  const useBtn = $('[data-act="v-detail-use"]', root);
+  if (useBtn) useBtn.addEventListener('click', () => { close(); openVoucherUseModal(v.id); });
   const topupBtn = $('[data-act="v-detail-topup"]', root);
   if (topupBtn) topupBtn.addEventListener('click', () => { close(); openVoucherTopupModal(v.id); });
+  const archiveBtn = $('[data-act="v-detail-archive"]', root);
+  if (archiveBtn) archiveBtn.addEventListener('click', async (e) => {
+    await submitLock(e.currentTarget, () => setAssetArchived('vouchers', v.id, true));
+    close(); // 归档成功后抽屉内对象已失效（loadAll 已刷），返回列表视图
+  });
+  const restoreBtn = $('[data-act="v-detail-restore"]', root);
+  if (restoreBtn) restoreBtn.addEventListener('click', async (e) => {
+    await submitLock(e.currentTarget, () => setAssetArchived('vouchers', v.id, false));
+    close();
+  });
   $('[data-act="v-detail-edit"]', root).addEventListener('click', () => { close(); openVoucherModal(v.id); });
   $('[data-act="v-detail-del"]', root).addEventListener('click', async () => {
     if (!(await confirmDialog('确定删除「' + v.name + '」？流水将一并删除。'))) return;
@@ -2850,25 +2955,38 @@ function memCatLabels() {
 }
 
 function renderMemberships() {
-  const list = state.memberships || [];
+  const av = state.archiveViewMembers; // 双视图开关：true=已归档视图
+  const list = av ? (state.membershipsArchived || []) : (state.memberships || []);
+  const archivedCount = (state.membershipsArchived || []).length;
   const meta = memCatLabels();
   let html =
     '<div class="page-title">会员 / 储值卡</div>' +
     '<div class="page-desc">视频会员、健身年卡、储值卡等订阅资产管理，金额与次数两种模式</div>' +
-    '<div class="toolbar"><button class="btn primary" id="btn-mem-add">＋ 添加会员卡</button>' +
+    '<div class="toolbar">' +
+    (av ? '' : '<button class="btn primary" id="btn-mem-add">＋ 添加会员卡</button>') +
     '<div class="spacer"></div>' +
-    '<select id="mem-cat-filter" class="filter-select">' +
+    '<div class="seg-toggle">' +
+    '<button class="btn small' + (av ? '' : ' primary') + '" id="btn-mem-view-active">未归档</button>' +
+    '<button class="btn small' + (av ? ' primary' : '') + '" id="btn-mem-view-archived">已归档' +
+    (archivedCount ? ' (' + archivedCount + ')' : '') + '</button>' +
+    '</div>' +
+    (av ? '' : '<select id="mem-cat-filter" class="filter-select">' +
     option2('all', '全部分类', state.membershipCatFilter) +
     Object.keys(meta).map((k) => option2(k, meta[k], state.membershipCatFilter)).join('') +
-    '</select></div>';
+    '</select>') +
+    '</div>';
 
-  if (!list.length) return html + emptyBox('还没有会员卡，点「添加会员卡」开始管理');
+  if (!list.length) {
+    if (av) return html + emptyBox('还没有已归档的会员卡');
+    if (archivedCount) return html + emptyBox('当前没有生效中的会员卡，已归档 ' + archivedCount + ' 张，切到「已归档」看看');
+    return html + emptyBox('还没有会员卡，点「添加会员卡」开始管理');
+  }
 
-  const cat = state.membershipCatFilter === 'all' ? '' : state.membershipCatFilter;
+  const cat = av ? '' : (state.membershipCatFilter === 'all' ? '' : state.membershipCatFilter);
   const filtered = cat ? list.filter((m) => m.category === cat) : list;
-  if (!filtered.length) return html + emptyBox('当前分类下没有会员卡');
+  if (!filtered.length) return html + (av ? emptyBox('还没有已归档的会员卡') : emptyBox('当前分类下没有会员卡'));
 
-  // 分类分组展示
+  // 分类分组展示（双视图共用）
   const byCat = {};
   for (const m of filtered) {
     const key = meta[m.category] || '其他';
@@ -2880,12 +2998,13 @@ function renderMemberships() {
     const items = byCat[catName].slice().sort((a, b) => String(a.expiry || '9999').localeCompare(String(b.expiry || '9999')));
     html += '<div class="bank-group"><div class="bank-header" style="cursor:default">' +
       '<span class="bank-name">' + esc(catName) + '</span><span class="bank-count">' + items.length + ' 张</span></div>' +
-      '<div class="bank-body">' + items.map(memRowHtml).join('') + '</div></div>';
+      // ⚠️ 箭头函数显式传 av（同 renderVouchers，防 map 第二参陷阱）
+      '<div class="bank-body">' + items.map((m) => memRowHtml(m, av)).join('') + '</div></div>';
   }
   return html;
 }
 
-function memRowHtml(m) {
+function memRowHtml(m, archivedView) {
   const catLabel = memCatLabels()[m.category] || '其他';
   let remainHtml;
   if (m.mode === 'amount') {
@@ -2897,13 +3016,18 @@ function memRowHtml(m) {
     remainHtml = '<div class="progress" style="margin-top:4px"><div class="progress-track"><div class="progress-fill' + (left === 0 ? ' done' : '') + '" style="width:' + pct + '%"></div></div>' +
       '<div class="progress-text"><span>已用 ' + used + ' / ' + total + '</span><span class="remaining' + (left === 0 ? ' over' : '') + '">剩 ' + left + ' 次</span></div></div>';
   }
-  return '<div class="card-row" data-mem-id="' + esc(m.id) + '">' +
+  // 归档视图：灰底弱化 + 「归档于」；行内按钮 = 恢复 + 详情（P1-4 只读）
+  const archivedMeta = archivedView && m.archivedAt ? '<div class="card-sub">归档于 ' + esc(String(m.archivedAt).slice(0, 10)) + '</div>' : '';
+  const actionsHtml = archivedView
+    ? '<button class="btn small" data-act="mem-restore">恢复</button> <button class="btn small" data-act="mem-detail">详情</button>'
+    : '<button class="btn small" data-act="mem-use">' + (m.mode === 'amount' ? '消费' : '使用') + '</button> ' +
+      '<button class="btn small" data-act="mem-detail">详情</button>';
+  return '<div class="card-row' + (archivedView ? ' archived' : '') + '" data-mem-id="' + esc(m.id) + '">' +
     '<div><div class="card-name">' + esc(m.name) + ' <span class="badge ' + (MEM_CAT_BADGE[m.category] || 'badge-default') + '">' + esc(catLabel) + '</span></div>' +
-    (m.note ? '<div class="card-sub">' + esc(m.note) + '</div>' : '') + '</div>' +
+    (m.note ? '<div class="card-sub">' + esc(m.note) + '</div>' : '') + archivedMeta + '</div>' +
     '<div>' + remainHtml + '</div>' +
     '<div class="fee-cell">' + daysBadge(m.expiry) + '</div>' +
-    '<div><button class="btn small" data-act="mem-use">' + (m.mode === 'amount' ? '消费' : '使用') + '</button> ' +
-    '<button class="btn small" data-act="mem-detail">详情</button></div>' +
+    '<div>' + actionsHtml + '</div>' +
     '</div>';
 }
 
@@ -2929,7 +3053,8 @@ function memFormHtml(m) {
 }
 
 function openMemModal(id) {
-  const editing = id ? (state.memberships || []).find((x) => x.id === id) : null;
+  // 编辑已归档项时主列表里没有该对象——数据源补上归档缓存（PUT 走 base 回填不丢归档态）
+  const editing = id ? (state.memberships || []).concat(state.membershipsArchived || []).find((x) => x.id === id) : null;
   if (id && !editing) return toast('会员卡不存在或已被删除', 'error');
   openModal('<div class="modal-title">' + (editing ? '编辑会员卡' : '添加会员卡') + '</div>', memFormHtml(editing),
     '<button class="btn" data-close>取消</button><button class="btn primary" id="btn-mem-save">保存</button>');
@@ -3003,10 +3128,12 @@ function openMemTxnModal(id, kind) {
   }));
 }
 
-// 会员卡详情抽屉
+// 会员卡详情抽屉（流水 + 编辑 + 删除 + 归档入口）
 function openMemDetail(id) {
-  const m = (state.memberships || []).find((x) => x.id === id);
+  // 数据源必须包含归档缓存：已归档视图点详情时主列表里没有该对象
+  const m = (state.memberships || []).concat(state.membershipsArchived || []).find((x) => x.id === id);
   if (!m) return;
+  const archived = m.archived === true;
   const root = $('#drawer-root');
   root.innerHTML = '<div class="overlay"></div><div class="drawer" id="drawer"></div>';
   const txns = (m.transactions || []).slice().sort((a, b) => String(b.date).localeCompare(String(a.date)) || String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
@@ -3015,32 +3142,43 @@ function openMemDetail(id) {
     '<td class="amount">' + fmtMoney(t.amount) + '</td>' +
     '<td>' + esc(t.note || '') + '</td></tr>').join('');
   const catLabel = memCatLabels()[m.category] || '其他';
+  // 归档态降级（决策 2/3）：隐藏消费/充值/回退，新增「恢复」；保留编辑/删除与流水表
+  const detailActions = archived
+    ? '<button class="btn small primary" data-act="md-restore">恢复</button>' +
+      '<button class="btn small" data-act="md-edit">编辑</button>' +
+      '<button class="btn small danger" data-act="md-del">删除</button>'
+    : '<button class="btn small primary" data-act="md-use">' + (m.mode === 'amount' ? '消费' : '使用') + '</button>' +
+      (m.mode === 'amount' ? '<button class="btn small" data-act="md-topup">充值</button>' : '') +
+      (m.mode === 'count' ? '<button class="btn small" data-act="md-undo">回退一次</button>' : '') +
+      '<button class="btn small" data-act="md-detail-archive">归档</button>' +
+      '<button class="btn small" data-act="md-edit">编辑</button>' +
+      '<button class="btn small danger" data-act="md-del">删除</button>';
   $('#drawer', root).innerHTML =
     '<div class="drawer-header"><div class="drawer-title">' + esc(m.name) +
-    '<div class="drawer-sub">' + esc(catLabel) + ' · ' + (m.mode === 'amount' ? '金额型' : '次数型') + '</div></div>' +
+    '<div class="drawer-sub">' + esc(catLabel) + ' · ' + (m.mode === 'amount' ? '金额型' : '次数型') + (archived ? ' · <span class="badge badge-default">已归档</span>' : '') + '</div></div>' +
     '<button class="drawer-close" data-act="close">✕</button></div>' +
     '<div class="drawer-body">' +
     '<div class="drawer-section"><h3>基础信息</h3><div class="info-grid">' +
     (m.mode === 'amount' ? infoItem('余额', fmtMoney(m.balance)) : infoItem('剩余次数', Math.max(0, (Number(m.totalUses) || 0) - (Number(m.usedUses) || 0)) + ' / ' + m.totalUses)) +
     infoItem('有效期', m.expiry ? esc(m.expiry) + ' ' + daysBadge(m.expiry) : '长期有效') +
+    (archived && m.archivedAt ? infoItem('归档时间', esc(String(m.archivedAt).slice(0, 10))) : '') +
     (m.note ? infoItem('备注', esc(m.note)) : '') +
     '</div>' +
     '<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">' +
-    '<button class="btn small primary" data-act="md-use">' + (m.mode === 'amount' ? '消费' : '使用') + '</button>' +
-    (m.mode === 'amount' ? '<button class="btn small" data-act="md-topup">充值</button>' : '') +
-    (m.mode === 'count' ? '<button class="btn small" data-act="md-undo">回退一次</button>' : '') +
-    '<button class="btn small" data-act="md-edit">编辑</button>' +
-    '<button class="btn small danger" data-act="md-del">删除</button>' +
+    detailActions +
     '</div></div>' +
     '<div class="drawer-section"><h3>流水记录（' + txns.length + '）</h3>' +
-    (txns.length ? '<table class="record-table"><thead><tr><th>日期</th><th>类型</th><th style="text-align:right">金额</th><th>备注</th></tr></thead><tbody>' + rows + '</tbody></table>'
+    (txns.length ? '<div class="table-scroll"><table class="record-table"><thead><tr><th>日期</th><th>类型</th><th style="text-align:right">金额</th><th>备注</th></tr></thead><tbody>' + rows + '</tbody></table></div>'
       : '<div style="font-size:13px;color:var(--text-3)">暂无流水</div>') +
     '</div></div>';
   requestAnimationFrame(() => { $('.overlay', root).classList.add('show'); $('#drawer', root).classList.add('show'); });
+  syncTableScrollHints(root);
   const close = () => { root.innerHTML = ''; };
   $('.overlay', root).addEventListener('click', close);
   $('[data-act="close"]', root).addEventListener('click', close);
-  $('[data-act="md-use"]', root).addEventListener('click', () => { close(); openMemTxnModal(m.id, 'use'); });
+  // 归档态隐藏了消费/充值/回退按钮，绑定前判空（防 TypeError 白屏）
+  const useBtn = $('[data-act="md-use"]', root);
+  if (useBtn) useBtn.addEventListener('click', () => { close(); openMemTxnModal(m.id, 'use'); });
   const topupBtn = $('[data-act="md-topup"]', root);
   if (topupBtn) topupBtn.addEventListener('click', () => { close(); openMemTxnModal(m.id, 'topup'); });
   const undoBtn = $('[data-act="md-undo"]', root);
@@ -3052,6 +3190,16 @@ function openMemDetail(id) {
       await loadAll();
     } catch (e) { toast(e.message, 'error'); }
   }));
+  const archiveBtn = $('[data-act="md-detail-archive"]', root);
+  if (archiveBtn) archiveBtn.addEventListener('click', async (e) => {
+    await submitLock(e.currentTarget, () => setAssetArchived('memberships', m.id, true));
+    close();
+  });
+  const restoreBtn = $('[data-act="md-restore"]', root);
+  if (restoreBtn) restoreBtn.addEventListener('click', async (e) => {
+    await submitLock(e.currentTarget, () => setAssetArchived('memberships', m.id, false));
+    close();
+  });
   $('[data-act="md-edit"]', root).addEventListener('click', () => { close(); openMemModal(m.id); });
   $('[data-act="md-del"]', root).addEventListener('click', async () => {
     if (!(await confirmDialog('确定删除「' + m.name + '」？流水将一并删除。'))) return;
@@ -3087,27 +3235,44 @@ function kgCycleLabels() {
 }
 
 function renderKnowledge() {
-  const list = state.knowledge || [];
+  const av = state.archiveViewKnowledge; // 双视图开关：true=已归档视图
+  const list = av ? (state.knowledgeArchived || []) : (state.knowledge || []);
+  const archivedCount = (state.knowledgeArchived || []).length;
   const meta = kgCatLabels();
+  // 页头口径（决策 5）：投入/在期只算未归档（服务端列表已排除归档）；
+  // 「总 Y」保持全量——优先取服务端 stats 全量口径，stats 缺失时退化为「未归档+已归档缓存」
   const totalSpend = list.reduce((s, k) => s + (Number(k.price) || 0), 0);
   const active = list.filter((k) => k.lifetime || !k.expiry || k.expiry >= today()).length;
+  const totalCount = (state.assetStats && state.assetStats.knowledge && Number(state.assetStats.knowledge.count))
+    || (list.length + archivedCount);
   let html =
     '<div class="page-title">知识库</div>' +
-    '<div class="page-desc">课程、专栏、社群、订阅等知识资产管理与使用追踪 · 年度投入 ' + fmtMoney(totalSpend) + ' · 在期 ' + active + ' / ' + list.length + '</div>' +
-    '<div class="toolbar"><button class="btn primary" id="btn-kg-add">＋ 添加资源</button>' +
+    '<div class="page-desc">课程、专栏、社群、订阅等知识资产管理与使用追踪 · 年度投入 ' + fmtMoney(totalSpend) + ' · 在期 ' + active + ' / 总 ' + totalCount + '</div>' +
+    '<div class="toolbar">' +
+    (av ? '' : '<button class="btn primary" id="btn-kg-add">＋ 添加资源</button>') +
     '<div class="spacer"></div>' +
-    '<select id="kg-cat-filter" class="filter-select">' +
+    '<div class="seg-toggle">' +
+    '<button class="btn small' + (av ? '' : ' primary') + '" id="btn-kg-view-active">未归档</button>' +
+    '<button class="btn small' + (av ? ' primary' : '') + '" id="btn-kg-view-archived">已归档' +
+    (archivedCount ? ' (' + archivedCount + ')' : '') + '</button>' +
+    '</div>' +
+    (av ? '' : '<select id="kg-cat-filter" class="filter-select">' +
     option2('all', '全部分类', state.knowledgeCatFilter) +
     Object.keys(meta).map((k) => option2(k, meta[k], state.knowledgeCatFilter)).join('') +
-    '</select></div>';
+    '</select>') +
+    '</div>';
 
-  if (!list.length) return html + emptyBox('还没有知识资源，点「添加资源」开始记录');
+  if (!list.length) {
+    if (av) return html + emptyBox('还没有已归档的知识资源');
+    if (archivedCount) return html + emptyBox('当前没有在期知识资源，已归档 ' + archivedCount + ' 项，切到「已归档」看看');
+    return html + emptyBox('还没有知识资源，点「添加资源」开始记录');
+  }
 
-  const cat = state.knowledgeCatFilter === 'all' ? '' : state.knowledgeCatFilter;
+  const cat = av ? '' : (state.knowledgeCatFilter === 'all' ? '' : state.knowledgeCatFilter);
   const filtered = cat ? list.filter((k) => k.category === cat) : list;
-  if (!filtered.length) return html + emptyBox('当前分类下没有资源');
+  if (!filtered.length) return html + (av ? emptyBox('还没有已归档的知识资源') : emptyBox('当前分类下没有资源'));
 
-  // 按分类分组
+  // 按分类分组（双视图共用）
   const byCat = {};
   for (const k of filtered) {
     const key = meta[k.category] || '其他';
@@ -3119,25 +3284,31 @@ function renderKnowledge() {
     const items = byCat[catName].slice().sort((a, b) => String(a.expiry || '9999').localeCompare(String(b.expiry || '9999')));
     html += '<div class="bank-group"><div class="bank-header" style="cursor:default">' +
       '<span class="bank-name">' + esc(catName) + '</span><span class="bank-count">' + items.length + ' 项 · 投入 ' + fmtMoney(items.reduce((s, k) => s + (Number(k.price) || 0), 0)) + '</span></div>' +
-      '<div class="bank-body">' + items.map(kgRowHtml).join('') + '</div></div>';
+      // ⚠️ 箭头函数显式传 av（防 map 第二参陷阱）
+      '<div class="bank-body">' + items.map((k) => kgRowHtml(k, av)).join('') + '</div></div>';
   }
   return html;
 }
 
-function kgRowHtml(k) {
+function kgRowHtml(k, archivedView) {
   const cycleLabel = kgCycleLabels()[k.cycle] || k.cycle;
   const typeLabel = kgTypeLabels()[k.resourceType] || k.resourceType;
   const activeBadge = k.lifetime ? '<span class="badge badge-gold">终身</span>'
     : (k.expiry && k.expiry < today() ? '<span class="badge badge-red">已到期</span>' : '<span class="badge badge-green">在期</span>');
   const progress = Number(k.progress) || 0;
   const uses = Number(k.uses) || 0;
-  return '<div class="card-row" data-kg-id="' + esc(k.id) + '">' +
+  // 归档视图：灰底弱化 + 「归档于」；行内按钮 = 恢复 + 详情（P1-4 只读）
+  const archivedMeta = archivedView && k.archivedAt ? '<div class="card-sub">归档于 ' + esc(String(k.archivedAt).slice(0, 10)) + '</div>' : '';
+  const actionsHtml = archivedView
+    ? '<button class="btn small" data-act="kg-restore">恢复</button> <button class="btn small" data-act="kg-detail">详情</button>'
+    : '<button class="btn small" data-act="kg-use">用一次</button> <button class="btn small" data-act="kg-detail">详情</button>';
+  return '<div class="card-row' + (archivedView ? ' archived' : '') + '" data-kg-id="' + esc(k.id) + '">' +
     '<div><div class="card-name">' + esc(k.title) + ' <span class="badge badge-blue">' + esc(typeLabel) + '</span></div>' +
     '<div class="card-sub">' + esc(k.platform || '未填写平台') + ' · ' + esc(cycleLabel) + ' ' + fmtMoney(k.price) + (k.account ? ' · ' + esc(k.account) : '') + '</div>' +
     '<div class="progress" style="margin-top:4px;max-width:260px"><div class="progress-track"><div class="progress-fill' + (progress >= 100 ? ' done' : '') + '" style="width:' + Math.min(100, progress) + '%"></div></div>' +
-    '<div class="progress-text"><span>进度 ' + progress + '% · 已用 ' + uses + ' 次</span></div></div></div>' +
+    '<div class="progress-text"><span>进度 ' + progress + '% · 已用 ' + uses + ' 次</span></div></div>' + archivedMeta + '</div>' +
     '<div class="fee-cell">' + activeBadge + ' ' + daysBadge(k.lifetime ? '' : k.expiry) + '</div>' +
-    '<div><button class="btn small" data-act="kg-use">用一次</button> <button class="btn small" data-act="kg-detail">详情</button></div>' +
+    '<div>' + actionsHtml + '</div>' +
     '</div>';
 }
 
@@ -3163,7 +3334,8 @@ function kgFormHtml(k) {
 }
 
 function openKgModal(id) {
-  const editing = id ? (state.knowledge || []).find((x) => x.id === id) : null;
+  // 编辑已归档项时主列表里没有该对象——数据源补上归档缓存（PUT 走 base 回填不丢归档态）
+  const editing = id ? (state.knowledge || []).concat(state.knowledgeArchived || []).find((x) => x.id === id) : null;
   if (id && !editing) return toast('资源不存在或已被删除', 'error');
   openModal('<div class="modal-title">' + (editing ? '编辑资源' : '添加资源') + '</div>', kgFormHtml(editing),
     '<button class="btn" data-close>取消</button><button class="btn primary" id="btn-kg-save">保存</button>');
@@ -3193,10 +3365,12 @@ function openKgModal(id) {
   }));
 }
 
-// 知识库详情抽屉（使用记录 + 续费流水 + 操作）
+// 知识库详情抽屉（使用记录 + 续费流水 + 操作 + 归档入口）
 function openKgDetail(id) {
-  const k = (state.knowledge || []).find((x) => x.id === id);
+  // 数据源必须包含归档缓存：已归档视图点详情时主列表里没有该对象
+  const k = (state.knowledge || []).concat(state.knowledgeArchived || []).find((x) => x.id === id);
   if (!k) return;
+  const archived = k.archived === true;
   const root = $('#drawer-root');
   root.innerHTML = '<div class="overlay"></div><div class="drawer" id="drawer"></div>';
   const useLog = (k.useLog || []).slice().sort((a, b) => String(b.date).localeCompare(String(a.date)));
@@ -3209,9 +3383,20 @@ function openKgDetail(id) {
   const histRows = hist.map((h) => '<tr><td>' + esc(h.date) + '</td>' +
     '<td><span class="badge badge-default">' + esc(HIST_LABEL[h.type] || h.type) + '</span></td>' +
     '<td class="amount">' + fmtMoney(h.amount) + '</td><td>' + esc(h.note || '') + '</td></tr>').join('');
+  // 归档态降级（决策 2/3）：隐藏用一次/回退/记流水，新增「恢复」；保留编辑/删除与两张表
+  const detailActions = archived
+    ? '<button class="btn small primary" data-act="kd-restore">恢复</button>' +
+      '<button class="btn small" data-act="kd-edit">编辑</button>' +
+      '<button class="btn small danger" data-act="kd-del">删除</button>'
+    : '<button class="btn small primary" data-act="kd-use">用一次</button>' +
+      '<button class="btn small" data-act="kd-undo">回退一次</button>' +
+      '<button class="btn small" data-act="kd-renew">记一笔流水</button>' +
+      '<button class="btn small" data-act="kd-detail-archive">归档</button>' +
+      '<button class="btn small" data-act="kd-edit">编辑</button>' +
+      '<button class="btn small danger" data-act="kd-del">删除</button>';
   $('#drawer', root).innerHTML =
     '<div class="drawer-header"><div class="drawer-title">' + esc(k.title) +
-    '<div class="drawer-sub">' + esc(k.platform || '未填写平台') + ' · ' + esc(types[k.resourceType] || k.resourceType) + ' · ' + esc(cats[k.category] || k.category) + '</div></div>' +
+    '<div class="drawer-sub">' + esc(k.platform || '未填写平台') + ' · ' + esc(types[k.resourceType] || k.resourceType) + ' · ' + esc(cats[k.category] || k.category) + (archived ? ' · <span class="badge badge-default">已归档</span>' : '') + '</div></div>' +
     '<button class="drawer-close" data-act="close">✕</button></div>' +
     '<div class="drawer-body">' +
     '<div class="drawer-section"><h3>基础信息</h3><div class="info-grid">' +
@@ -3219,30 +3404,30 @@ function openKgDetail(id) {
     infoItem('累计使用', (Number(k.uses) || 0) + ' 次') +
     infoItem('购买日期', esc(k.purchaseDate || '—')) +
     infoItem('到期日', k.lifetime ? '终身有效' : (k.expiry ? esc(k.expiry) + ' ' + daysBadge(k.expiry) : '未设置')) +
+    (archived && k.archivedAt ? infoItem('归档时间', esc(String(k.archivedAt).slice(0, 10))) : '') +
     (k.account ? infoItem('账号', esc(k.account)) : '') +
     ((k.tags || []).length ? infoItem('标签', esc(k.tags.join('、'))) : '') +
     (k.note ? infoItem('备注', esc(k.note)) : '') +
     '</div>' +
     '<div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">' +
-    '<button class="btn small primary" data-act="kd-use">用一次</button>' +
-    '<button class="btn small" data-act="kd-undo">回退一次</button>' +
-    '<button class="btn small" data-act="kd-renew">记一笔流水</button>' +
-    '<button class="btn small" data-act="kd-edit">编辑</button>' +
-    '<button class="btn small danger" data-act="kd-del">删除</button>' +
+    detailActions +
     '</div></div>' +
     '<div class="drawer-section"><h3>使用记录（' + useLog.length + '）</h3>' +
-    (useRows ? '<table class="record-table"><thead><tr><th>日期</th><th>说明</th></tr></thead><tbody>' + useRows + '</tbody></table>'
+    (useRows ? '<div class="table-scroll"><table class="record-table"><thead><tr><th>日期</th><th>说明</th></tr></thead><tbody>' + useRows + '</tbody></table></div>'
       : '<div style="font-size:13px;color:var(--text-3)">暂无使用记录</div>') +
     '</div>' +
     '<div class="drawer-section"><h3>付费流水（' + hist.length + '）</h3>' +
-    (histRows ? '<table class="record-table"><thead><tr><th>日期</th><th>类型</th><th style="text-align:right">金额</th><th>备注</th></tr></thead><tbody>' + histRows + '</tbody></table>'
+    (histRows ? '<div class="table-scroll"><table class="record-table"><thead><tr><th>日期</th><th>类型</th><th style="text-align:right">金额</th><th>备注</th></tr></thead><tbody>' + histRows + '</tbody></table></div>'
       : '<div style="font-size:13px;color:var(--text-3)">暂无流水</div>') +
     '</div></div>';
   requestAnimationFrame(() => { $('.overlay', root).classList.add('show'); $('#drawer', root).classList.add('show'); });
+  syncTableScrollHints(root);
   const close = () => { root.innerHTML = ''; };
   $('.overlay', root).addEventListener('click', close);
   $('[data-act="close"]', root).addEventListener('click', close);
-  $('[data-act="kd-use"]', root).addEventListener('click', (e) => submitLock(e.currentTarget, async () => {
+  // 归档态隐藏了用一次/回退/记流水按钮，绑定前判空（防 TypeError 白屏）
+  const useBtn = $('[data-act="kd-use"]', root);
+  if (useBtn) useBtn.addEventListener('click', (e) => submitLock(e.currentTarget, async () => {
     try {
       const r = await api('/api/knowledge/' + k.id + '/use', { method: 'POST', body: { date: today(), note: '' } });
       toast('已记录使用（累计 ' + r.uses + ' 次）');
@@ -3250,7 +3435,8 @@ function openKgDetail(id) {
       await loadAll();
     } catch (e) { toast(e.message, 'error'); }
   }));
-  $('[data-act="kd-undo"]', root).addEventListener('click', (e) => submitLock(e.currentTarget, async () => {
+  const undoBtn = $('[data-act="kd-undo"]', root);
+  if (undoBtn) undoBtn.addEventListener('click', (e) => submitLock(e.currentTarget, async () => {
     try {
       const r = await api('/api/knowledge/' + k.id + '/use', { method: 'POST', body: { undo: true } });
       toast('已回退（累计 ' + r.uses + ' 次）');
@@ -3258,7 +3444,18 @@ function openKgDetail(id) {
       await loadAll();
     } catch (e) { toast(e.message, 'error'); }
   }));
-  $('[data-act="kd-renew"]', root).addEventListener('click', () => { close(); openKgHistoryModal(k.id); });
+  const renewBtn = $('[data-act="kd-renew"]', root);
+  if (renewBtn) renewBtn.addEventListener('click', () => { close(); openKgHistoryModal(k.id); });
+  const archiveBtn = $('[data-act="kd-detail-archive"]', root);
+  if (archiveBtn) archiveBtn.addEventListener('click', async (e) => {
+    await submitLock(e.currentTarget, () => setAssetArchived('knowledge', k.id, true));
+    close();
+  });
+  const restoreBtn = $('[data-act="kd-restore"]', root);
+  if (restoreBtn) restoreBtn.addEventListener('click', async (e) => {
+    await submitLock(e.currentTarget, () => setAssetArchived('knowledge', k.id, false));
+    close();
+  });
   $('[data-act="kd-edit"]', root).addEventListener('click', () => { close(); openKgModal(k.id); });
   $('[data-act="kd-del"]', root).addEventListener('click', async () => {
     if (!(await confirmDialog('确定删除「' + k.title + '」？使用记录与流水将一并删除。'))) return;
@@ -3345,46 +3542,109 @@ async function loadAssetFeed() {
       'knowledge-pay': { label: '知识', cls: 'badge-green' },
       benefit: { label: '权益', cls: 'badge-gold' },
     };
-    body.innerHTML = '<table class="record-table"><thead><tr><th>日期</th><th>来源</th><th>事项</th><th>对象</th><th style="text-align:right">金额</th></tr></thead><tbody>' +
+    body.innerHTML = '<div class="table-scroll"><table class="record-table"><thead><tr><th>日期</th><th>来源</th><th>事项</th><th>对象</th><th style="text-align:right">金额</th></tr></thead><tbody>' +
       feed.map((f) => {
         const km = KIND_META[f.kind] || { label: f.kind, cls: 'badge-default' };
         return '<tr><td>' + esc(f.date) + '</td>' +
           '<td><span class="badge ' + km.cls + '">' + esc(km.label) + '</span></td>' +
           '<td>' + esc(f.title || '') + '</td><td>' + esc(f.sub || '') + '</td>' +
           '<td class="amount">' + (Number(f.amount) ? fmtMoney(f.amount) : '—') + '</td></tr>';
-      }).join('') + '</tbody></table>';
+      }).join('') + '</tbody></table></div>';
+    // 动态流是异步渲染的：渲染完补一次横滑判定
+    syncTableScrollHints(body);
   } catch (e) {
     body.innerHTML = emptyBox('动态加载失败：' + esc(e.message));
   }
+}
+
+// ---------- 归档：共享数据层 ----------
+// 已归档列表懒加载：kind = memberships | vouchers | knowledge
+// 缓存 null=未加载过（发起请求），[] =加载过且为空（不再重复请求）
+async function ensureArchived(kind, force) {
+  if (!force && Array.isArray(state[kind + 'Archived'])) return;
+  try { state[kind + 'Archived'] = await api('/api/' + kind + '?archived=1'); }
+  catch (e) { toast('已归档列表加载失败：' + e.message, 'error'); }
+}
+
+// 归档 / 恢复（幂等动作）：主列表与归档缓存一起刷，保证工具栏「已归档 (N)」计数即时正确
+async function setAssetArchived(kind, id, wantArchive) {
+  try {
+    await api('/api/' + kind + '/' + id + '/' + (wantArchive ? 'archive' : 'unarchive'), { method: 'POST' });
+    toast(wantArchive ? '已归档，可在「已归档」中恢复' : '已恢复');
+    await loadAll();                  // 主列表 + assetStats（内部已重置归档缓存，故下行走 force）
+    await ensureArchived(kind, true); // 归档缓存（含计数徽标）强制重取
+  } catch (e) { toast(e.message, 'error'); }
 }
 
 // 扩展资产页面的事件绑定（在 bindPageEvents 末尾调用）
 function bindAssetPageEvents() {
   const app = $('#app');
   if (state.page === 'vouchers') {
-    $('#vou-type-filter', app).addEventListener('change', (e) => { state.voucherTypeFilter = e.target.value; render(); });
-    $('#btn-vou-add', app).addEventListener('click', () => openVoucherModal(null));
-    $('#btn-brand-add', app).addEventListener('click', openBrandsModal);
+    // 视图切换（决策 6）：切「已归档」懒加载缓存；三页开关互不共用（防串台教训）
+    const vActive = $('#btn-vou-view-active', app);
+    if (vActive) vActive.addEventListener('click', () => { state.archiveViewVouchers = false; render(); });
+    const vArch = $('#btn-vou-view-archived', app);
+    if (vArch) vArch.addEventListener('click', async () => {
+      state.archiveViewVouchers = true;
+      await ensureArchived('vouchers');
+      render();
+    });
+    // 筛选/添加按钮只在未归档视图渲染，归档视图下元素不存在——判空
+    const typeFilter = $('#vou-type-filter', app);
+    if (typeFilter) typeFilter.addEventListener('change', (e) => { state.voucherTypeFilter = e.target.value; render(); });
+    const addBtn = $('#btn-vou-add', app);
+    if (addBtn) addBtn.addEventListener('click', () => openVoucherModal(null));
+    const brandBtn = $('#btn-brand-add', app);
+    if (brandBtn) brandBtn.addEventListener('click', openBrandsModal);
     $$('.card-row[data-vou-id]', app).forEach((row) => {
-      $('[data-act="vou-use"]', row).addEventListener('click', () => openVoucherUseModal(row.dataset.vouId));
+      // 已归档行没有核销按钮、未归档行没有恢复按钮——都判空
+      const useBtn = $('[data-act="vou-use"]', row);
+      if (useBtn) useBtn.addEventListener('click', () => openVoucherUseModal(row.dataset.vouId));
+      const restoreBtn = $('[data-act="vou-restore"]', row);
+      if (restoreBtn) restoreBtn.addEventListener('click', () => setAssetArchived('vouchers', row.dataset.vouId, false));
       $('[data-act="vou-detail"]', row).addEventListener('click', () => openVoucherDetail(row.dataset.vouId));
     });
   } else if (state.page === 'memberships') {
-    $('#btn-mem-add', app).addEventListener('click', () => openMemModal(null));
+    const mActive = $('#btn-mem-view-active', app);
+    if (mActive) mActive.addEventListener('click', () => { state.archiveViewMembers = false; render(); });
+    const mArch = $('#btn-mem-view-archived', app);
+    if (mArch) mArch.addEventListener('click', async () => {
+      state.archiveViewMembers = true;
+      await ensureArchived('memberships');
+      render();
+    });
+    const addBtn = $('#btn-mem-add', app);
+    if (addBtn) addBtn.addEventListener('click', () => openMemModal(null));
     const catSel = $('#mem-cat-filter', app);
     if (catSel) catSel.addEventListener('change', (e) => {
       state.membershipCatFilter = e.target.value;
       render();
     });
     $$('.card-row[data-mem-id]', app).forEach((row) => {
-      $('[data-act="mem-use"]', row).addEventListener('click', () => openMemTxnModal(row.dataset.memId, 'use'));
+      const useBtn = $('[data-act="mem-use"]', row);
+      if (useBtn) useBtn.addEventListener('click', () => openMemTxnModal(row.dataset.memId, 'use'));
+      const restoreBtn = $('[data-act="mem-restore"]', row);
+      if (restoreBtn) restoreBtn.addEventListener('click', () => setAssetArchived('memberships', row.dataset.memId, false));
       $('[data-act="mem-detail"]', row).addEventListener('click', () => openMemDetail(row.dataset.memId));
     });
   } else if (state.page === 'knowledge') {
-    $('#kg-cat-filter', app).addEventListener('change', (e) => { state.knowledgeCatFilter = e.target.value; render(); });
-    $('#btn-kg-add', app).addEventListener('click', () => openKgModal(null));
+    const kActive = $('#btn-kg-view-active', app);
+    if (kActive) kActive.addEventListener('click', () => { state.archiveViewKnowledge = false; render(); });
+    const kArch = $('#btn-kg-view-archived', app);
+    if (kArch) kArch.addEventListener('click', async () => {
+      state.archiveViewKnowledge = true;
+      await ensureArchived('knowledge');
+      render();
+    });
+    const addBtn = $('#btn-kg-add', app);
+    if (addBtn) addBtn.addEventListener('click', () => openKgModal(null));
+    const catFilter = $('#kg-cat-filter', app);
+    if (catFilter) catFilter.addEventListener('change', (e) => { state.knowledgeCatFilter = e.target.value; render(); });
     $$('.card-row[data-kg-id]', app).forEach((row) => {
-      $('[data-act="kg-use"]', row).addEventListener('click', () => openKgUseQuick(row.dataset.kgId));
+      const useBtn = $('[data-act="kg-use"]', row);
+      if (useBtn) useBtn.addEventListener('click', () => openKgUseQuick(row.dataset.kgId));
+      const restoreBtn = $('[data-act="kg-restore"]', row);
+      if (restoreBtn) restoreBtn.addEventListener('click', () => setAssetArchived('knowledge', row.dataset.kgId, false));
       $('[data-act="kg-detail"]', row).addEventListener('click', () => openKgDetail(row.dataset.kgId));
     });
   } else if (state.page === 'assetstats') {
