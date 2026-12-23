@@ -314,6 +314,79 @@ async function main() {
   const cItems = items2.filter((it) => it.key && it.key.includes(hC));
   check('丙（未还、不在组）仍有逐卡提醒', cItems.length === 1, 'keys=' + items2.map((x) => x.key).join(','));
 
+  // ---------- 账单已还状态首页显示（v1.5.1）----------
+  console.log('\n== billPaid on /api/mycards ==');
+  // 独立场景（3 张新持卡，2 张进组），不与上面 2026-12 月的断言互相干扰。
+  // 账单月份取各卡 payment.billMonth（与 bills/generate、提醒引擎同口径，随系统日期变化）
+  r = await api('POST', '/api/cards', { bank: '状态银行', name: '状态测试卡', level: '金卡', org: '银联', annualFee: '300' }, token);
+  check('创建卡种(状态测试)', r.status === 201 && r.body.id, 'status=' + r.status);
+  const statCardId = r.body.cardId || r.body.id;
+  const mkStatHolder = async (alias) => {
+    const rr = await api('POST', '/api/mycards', { cardId: statCardId, alias, creditLimit: '30000' }, token);
+    return rr.body.id;
+  };
+  const sA = await mkStatHolder('状态甲');
+  const sB = await mkStatHolder('状态乙');
+  const sC = await mkStatHolder('状态丙');
+  r = await api('POST', '/api/billgroups', { name: '状态测试组', memberIds: [sA, sB] }, token);
+  check('创建账单组(状态甲+乙)', r.status === 201, JSON.stringify(r.body).slice(0, 120));
+  const statGrpId = r.body.id;
+
+  // 取本期账单月份；此时三卡均无账单 → billPaid 应为 false（无账单可还）
+  r = await api('GET', '/api/mycards', undefined, token);
+  const rowOf = (list, id) => (list || []).find((x) => x.id === id) || {};
+  let list0 = r.body.data || (Array.isArray(r.body) ? r.body : []);
+  check('三卡本期账单月份一致', !!rowOf(list0, sA).payment.billMonth
+    && rowOf(list0, sA).payment.billMonth === rowOf(list0, sB).payment.billMonth
+    && rowOf(list0, sB).payment.billMonth === rowOf(list0, sC).payment.billMonth,
+    [sA, sB, sC].map((id) => rowOf(list0, id).payment.billMonth).join('/'));
+  check('无账单时组内甲 billPaid=false', rowOf(list0, sA).payment.billPaid === false, JSON.stringify(rowOf(list0, sA).payment));
+  const bmA = rowOf(list0, sA).payment.billMonth;
+
+  const mkStatBill = async (myCardId, amount) => {
+    const rr = await api('POST', '/api/bills', { myCardId, month: bmA, amount, dueDate: bmA + '-28', paid: '未还' }, token);
+    return rr.body.id;
+  };
+  const sbA = await mkStatBill(sA, 1000);
+  const sbB = await mkStatBill(sB, 2000);
+  await mkStatBill(sC, 1500);
+
+  // 1. 全部未还：billPaid=false，billPaidPartial=false
+  r = await api('GET', '/api/mycards', undefined, token);
+  list0 = r.body.data || (Array.isArray(r.body) ? r.body : []);
+  check('未标记前：组内甲 billPaid=false', rowOf(list0, sA).payment.billPaid === false, JSON.stringify(rowOf(list0, sA).payment));
+  check('未标记前：组内甲 billPaidPartial=false', rowOf(list0, sA).payment.billPaidPartial === false, JSON.stringify(rowOf(list0, sA).payment));
+  check('未标记前：组内乙 billPaid=false', rowOf(list0, sB).payment.billPaid === false, JSON.stringify(rowOf(list0, sB).payment));
+  check('未标记前：独立丙 billPaid=false', rowOf(list0, sC).payment.billPaid === false, JSON.stringify(rowOf(list0, sC).payment));
+
+  // 2. 甲标记已还（在组内 → 整组同月联动）→ 甲乙 billPaid=true，丙不受影响
+  r = await api('POST', '/api/bills/' + sbA + '/paid', { paid: '已还' }, token);
+  check('状态组内标记已还 → groupLinked', r.status === 200 && r.body.groupLinked === true, JSON.stringify(r.body).slice(0, 120));
+  r = await api('GET', '/api/mycards', undefined, token);
+  list0 = r.body.data || (Array.isArray(r.body) ? r.body : []);
+  check('整组已还：甲 billPaid=true', rowOf(list0, sA).payment.billPaid === true, JSON.stringify(rowOf(list0, sA).payment));
+  check('整组已还：乙 billPaid=true（组级联动）', rowOf(list0, sB).payment.billPaid === true, JSON.stringify(rowOf(list0, sB).payment));
+  check('整组已还：独立丙 billPaid=false', rowOf(list0, sC).payment.billPaid === false, JSON.stringify(rowOf(list0, sC).payment));
+
+  // 3. 反向标记未还（不联动）→ 组内一已还一未还：组口径 billPaid=false，billPaidPartial=true
+  r = await api('POST', '/api/bills/' + sbA + '/paid', { paid: '未还' }, token);
+  check('状态组反向标记 → 不联动', r.status === 200 && r.body.groupLinked === false, JSON.stringify(r.body).slice(0, 120));
+  r = await api('GET', '/api/mycards', undefined, token);
+  list0 = r.body.data || (Array.isArray(r.body) ? r.body : []);
+  check('组内一已还一未还：甲 billPaid=false', rowOf(list0, sA).payment.billPaid === false, JSON.stringify(rowOf(list0, sA).payment));
+  check('组内一已还一未还：乙 billPaid=false（同组口径）', rowOf(list0, sB).payment.billPaid === false, JSON.stringify(rowOf(list0, sB).payment));
+  check('组内一已还一未还：甲 billPaidPartial=true', rowOf(list0, sA).payment.billPaidPartial === true, JSON.stringify(rowOf(list0, sA).payment));
+  check('组内一已还一未还：乙 billPaidPartial=true', rowOf(list0, sB).payment.billPaidPartial === true, JSON.stringify(rowOf(list0, sB).payment));
+
+  // 4. 再次标记已还 → 整组 billPaid 翻回 true
+  await api('POST', '/api/bills/' + sbA + '/paid', { paid: '已还' }, token);
+  r = await api('GET', '/api/mycards', undefined, token);
+  list0 = r.body.data || (Array.isArray(r.body) ? r.body : []);
+  check('重标已还：甲 billPaid=true', rowOf(list0, sA).payment.billPaid === true, JSON.stringify(rowOf(list0, sA).payment));
+  check('重标已还：乙 billPaid=true', rowOf(list0, sB).payment.billPaid === true, JSON.stringify(rowOf(list0, sB).payment));
+  check('重标已还：甲 billPaidPartial=false', rowOf(list0, sA).payment.billPaidPartial === false, JSON.stringify(rowOf(list0, sA).payment));
+  check('状态组存在（清理前置）', !!statGrpId, 'statGrpId=' + statGrpId);
+
   // ---------- 清理 ----------
   console.log('\n== cleanup ==');
   r = await api('DELETE', '/api/knowledge/' + kgId, undefined, token);

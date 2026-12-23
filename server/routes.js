@@ -296,7 +296,28 @@ function buildIndexes() {
     if (!m.has(key)) m.set(key, []);
     m.get(key).push(r);
   }
-  return { consByCard, benByCard };
+  // 账单按卡分桶 + 账单组分桶（computeMyCard 的 billPaid 组口径用；
+  // 与 consByCard 同风格：一次性建索引，避免每张卡对全表反复 filter）
+  const billsByCard = new Map();
+  for (const b of getBills()) {
+    let arr = billsByCard.get(b.myCardId);
+    if (!arr) { arr = []; billsByCard.set(b.myCardId, arr); }
+    arr.push(b);
+  }
+  const myCards = getMyCards();
+  // 账单组分桶：组口径 = 组内所有成员（按 mycards[].billGroupId 关联）的账单汇总。
+  // 与组级标记已还端点一致：组内一卡未生成本期账单时该卡无账单可还，
+  // 不参与「已还」判定（组口径只覆盖已存在的组内账单）。
+  // 未入组卡不进任何组桶（组口径为空时 computeMyCard 退回单卡口径）。
+  const billsByGroup = new Map();
+  for (const m of myCards) {
+    if (!m.billGroupId) continue;
+    let arr = billsByGroup.get(m.billGroupId);
+    if (!arr) { arr = []; billsByGroup.set(m.billGroupId, arr); }
+    const cur = billsByCard.get(m.id) || [];
+    for (const b of cur) arr.push(b);
+  }
+  return { consByCard, benByCard, billsByCard, billsByGroup };
 }
 
 function cardRecords(idx, myCardId) {
@@ -388,6 +409,19 @@ function computeMyCard(mc, now, idx) {
   }
   // 还款信息（宽限期 + 两种还款方式）与预警分级
   const payment = D.paymentInfo(mc, now);
+  // 本期账单还款态（首页/卡行展示用）：billMonth 与 bills/generate 同口径；
+  // 未生成本期账单时视为未还（无账单可还）。组内取整组（组内任一未还 → 组口径未还）。
+  // 组口径用 billsByGroup（组内成员账单汇总），单卡口径用 billsByCard；
+  // 两者都是 buildIndexes 一次性建好的分桶，避免每张卡全量 filter。
+  {
+    const gid = mc.billGroupId || '';
+    const scope = gid
+      ? (idx.billsByGroup ? idx.billsByGroup.get(gid) : null)
+      : (idx.billsByCard ? idx.billsByCard.get(mc.id) : null);
+    const monthBills = (scope || []).filter((b) => b.month === payment.billMonth);
+    payment.billPaid = monthBills.length > 0 && monthBills.every((b) => b.paid === '已还');
+    payment.billPaidPartial = monthBills.length > 0 && !payment.billPaid && monthBills.some((b) => b.paid === '已还');
+  }
   const feeStatus = feeStatusOf(mc, now, ws);
   const feeWaived = feeStatus !== '未达标';
   // 注意：nextFeeDate 是计算字段，必须先算出来再用于「距年费月数」

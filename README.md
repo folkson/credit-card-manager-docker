@@ -27,8 +27,8 @@ docker compose up -d --build    # 改代码后重新构建
 不用 compose 也可以：
 
 ```bash
-docker build -t credit-card-manager:1.5.0 .
-docker run -d --name credit-card-manager -p 3000:3000 -v guanka-data:/app/data --restart unless-stopped credit-card-manager:1.5.0
+docker build -t credit-card-manager:1.5.1 .
+docker run -d --name credit-card-manager -p 3000:3000 -v guanka-data:/app/data --restart unless-stopped credit-card-manager:1.5.1
 ```
 
 首次启动自动写入内置卡种库（83 张常见卡 / 15 家银行，示例数据），无需任何配置。
@@ -283,6 +283,7 @@ TRUST_PROXY=1
 
 | 版本 | 更新内容 |
 |---|---|
+| 1.5.1 | 账单已还状态首页显示：统计卡「本月账单待还」（本期各卡/各组账单金额汇总，组内只计一次）+ 卡行「✓ 本期已还」徽章；已还判定为整组口径（组内所有成员的本月账单全部已还才算已还），单卡无账单时视为未还 |
 | 1.5.0 | 账单已还款组级联动：账单流水一键标记已还，卡在合并账单组内时整组同月联动标记、整组不再提醒；单卡标记后本卡不再提醒 |
 | 1.4.0 | 移动端适配：抽屉/表格/表单/弹窗全模块响应式（≤768px 断点），`syncTableScrollHints` 统一横滑提示，底部导航吸底；修复 ResizeObserver 泄漏（21 轮重绘注册集合恒定）与 `overflow-y: clip` sticky 失效 |
 | 1.3.0 | 三模块归档：会员卡/卡票/知识库支持归档与恢复（幂等），归档项不进提醒、日历、统计、动态流，写端点全部拦截；`?archived=1` 分流列表 |

@@ -360,6 +360,7 @@ function renderMyCards() {
     statCard('各银行最高授信合计', fmtMoney(s.maxCreditSum), '每家银行取最高额度相加', false) +
     statCard('本月总消费', fmtMoney(s.monthSpend), '年度总消费 ' + fmtMoney(s.yearSpend), false) +
     statCard('年费即将到期', fmtInt(s.feeExpiring.length) + ' 张', s.feeExpiring.length ? '30 天内需缴费：' + feeNames : '暂无需要缴费的卡', s.feeExpiring.length > 0, 'stat-fee-expiring') +
+    billStatCardHtml() +
     '</div>' +
     '<div class="toolbar">' +
     '<button class="btn primary" id="btn-add-card">＋ 添加持卡</button>' +
@@ -448,6 +449,50 @@ function statCard(label, value, sub, warn, id) {
     '<div class="stat-sub">' + sub + '</div></div>';
 }
 
+// 本月账单统计卡：本期（billMonth 口径）各卡/各组账单的已还/待还汇总。
+// 组内卡取整组口径（与标记已还的组级联动一致：一组一还，全组计已还），
+// 且每个组只计一次——组内多卡共享同一笔还款，逐卡累计会把金额/张数重复计入。
+// 本期没有账单的卡不参与统计（无账单可还，不应显示「待还 ¥0」）。
+function billStatCardHtml() {
+  let unpaidAmt = 0, unpaidCnt = 0, paidAmt = 0, paidCnt = 0;
+  const seenGroups = new Set();
+  for (const m of state.myCards || []) {
+    if (m.billGroupId) {
+      if (seenGroups.has(m.billGroupId)) continue;
+      seenGroups.add(m.billGroupId);
+    }
+    const list = myBillsOfMonth(m);
+    if (!list.length) continue;
+    if ((m.payment || {}).billPaid) {
+      // 整组/单卡本期账单全部已还（服务端 payment.billPaid 口径）
+      paidCnt++;
+      paidAmt += amountSum(list);
+    } else {
+      const unpaid = list.filter((b) => b.paid !== '已还');
+      if (!unpaid.length) continue;
+      unpaidCnt++;
+      unpaidAmt += amountSum(unpaid);
+    }
+  }
+  const sub = paidCnt
+    ? '已还 ' + fmtInt(paidCnt) + ' 张 / ¥' + fmtMoney(paidAmt)
+    : '暂无已还账单';
+  return statCard('本月账单待还', fmtMoney(unpaidAmt), sub, unpaidCnt > 0, false);
+}
+
+// 本期账单列表（billMonth 与服务端 payment.billMonth 同口径）：
+// 入组卡取整组（组内成员账单汇总），未入组卡只取本卡
+function myBillsOfMonth(m) {
+  const bm = (m.payment || {}).billMonth;
+  return (m.billGroupId ? groupMembersOf(m) : [m])
+    .flatMap((x) => myBills(x).filter((b) => b.month === bm));
+}
+
+// 账单金额合计（入参已是筛好的账单列表）
+function amountSum(list) {
+  return list.reduce((s, b) => s + (Number(b.amount) || 0), 0);
+}
+
 function cardRowHtml(m) {
   const p = m.payment || {};
   const groupBadge = m.billGroupId
@@ -468,6 +513,8 @@ const FEE_ALERT_BADGE = { '无年费': 'badge-green', '本年豁免': 'badge-gre
 
 function repayBadgeHtml(m) {
   const p = m.payment || {};
+  // 本期账单已标记已还（组内=整组已还）：绿色「本期已还」置顶，预警徽章不再展示
+  if (p.billPaid) return '<span class="badge badge-green" title="本期账单已标记已还">✓ 本期已还</span>';
   const txt = p.repayAlert || '正常';
   if (txt === '正常') return '';
   return '<span class="badge ' + (REPAY_BADGE[txt] || 'badge-default') + '">还款' + esc(txt) + '</span>';
