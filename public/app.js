@@ -1838,8 +1838,16 @@ function bindDrawerEvents(m) {
       const id = btn.closest('tr').dataset.billId;
       const b = (state.bills || []).find((x) => x.id === id);
       if (!b) return;
+      const toPaid = b.paid !== '已还';
+      // 组级联动确认：卡在合并账单组内时，标记已还会把整组同月账单一并标记已还
+      if (toPaid && m.billGroupId) {
+        const grp = (state.billGroups || []).find((g) => g.id === m.billGroupId);
+        const grpName = grp ? grp.name : '合并账单组';
+        if (!(await confirmDialog('这张卡在合并账单组「' + grpName + '」内，标记已还后整组同月账单将一并标记已还，整组不再提醒。确定？'))) return;
+      }
       try {
-        await api('/api/bills/' + id, { method: 'PUT', body: { paid: b.paid === '已还' ? '未还' : '已还' } });
+        await api('/api/bills/' + id + '/paid', { method: 'POST', body: { paid: toPaid ? '已还' : '未还' } });
+        toast(toPaid ? '已标记已还' + (m.billGroupId ? '（整组同月联动）' : '') : '已标记未还');
         await loadAll();
       } catch (e) { toast(e.message, 'error'); }
     });

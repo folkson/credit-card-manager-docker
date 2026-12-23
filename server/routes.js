@@ -570,6 +570,7 @@ function matchRoute(method, pathname) {
     ['PUT', /^\/api\/billgroups\/([^/]+)$/],
     ['DELETE', /^\/api\/billgroups\/([^/]+)$/],
     ['POST', /^\/api\/mycards\/([^/]+)\/bills\/generate$/],
+    ['POST', /^\/api\/bills\/([^/]+)\/paid$/],
     ['GET', /^\/api\/assets\/meta$/],
     ['GET', /^\/api\/assets\/stats$/],
     ['GET', /^\/api\/assets\/feed$/],
@@ -1713,6 +1714,44 @@ async function handle(method, pathname, url, body, req) {
     store.write('bills', bills.filter((b) => b.id !== billMatch[1]));
     if (del) syncBillConsumption(del, false, 0, now);
     return json({ ok: true });
+  }
+  // ---- 账单已还款（组级联动）：单卡标记后本卡不再提醒；卡在账单组内则
+  //      整组同月账单一并标记已还，整组提醒消失。反向标记未还仅恢复本条，
+  //      不联动组内其他卡（最小实现，避免一次误触全组回退）。
+  //      复用 PUT /api/bills/:id 的字段归一化语义（paidDate 自动回填/清空）。
+  const billPaidMatch = pathname.match(/^\/api\/bills\/([^/]+)\/paid$/);
+  if (billPaidMatch && method === 'POST') {
+    const bills = getBills();
+    const cur = bills.find((b) => b.id === billPaidMatch[1]);
+    if (!cur) return err('账单不存在', 404);
+    const wantPaid = !((body || {}).paid === '未还'); // 默认标记已还；显式传 paid:'未还' 为反向
+    if (wantPaid) {
+      const today = U.todayStr();
+      const mc = getMyCards().find((m) => m.id === cur.myCardId);
+      const gid = mc && mc.billGroupId;
+      const groupMembers = gid ? getMyCards().filter((m) => m.billGroupId === gid) : [];
+      if (groupMembers.length) {
+        const memberIds = new Set(groupMembers.map((m) => m.id));
+        // 整组同月联动：组内各卡该月账单一并标记已还（组内还款日一致、同额合并，
+        // 一次还款即整组完成；幂等——已是已还的不再改 paidDate）
+        for (let j = 0; j < bills.length; j++) {
+          const b = bills[j];
+          if (!memberIds.has(b.myCardId) || b.month !== cur.month) continue;
+          if (b.paid === '已还') continue;
+          bills[j] = { ...b, paid: '已还', paidDate: U.parseDateStr(b.paidDate) ? b.paidDate : today };
+        }
+        store.write('bills', bills);
+        return json({ ok: true, groupLinked: true, affected: bills.filter((b) => memberIds.has(b.myCardId) && b.month === cur.month).length, bill: cur });
+      }
+    }
+    // 单卡（或反向标记未还）：只动本条
+    const today2 = U.todayStr();
+    const idx = bills.indexOf(cur);
+    bills[idx] = wantPaid
+      ? { ...cur, paid: '已还', paidDate: U.parseDateStr(cur.paidDate) ? cur.paidDate : today2 }
+      : { ...cur, paid: '未还', paidDate: '' };
+    store.write('bills', bills);
+    return json({ ok: true, groupLinked: false, affected: 1, bill: bills[idx] });
   }
   const billGenMatch = pathname.match(/^\/api\/mycards\/([^/]+)\/bills\/generate$/);
   if (billGenMatch && method === 'POST') {

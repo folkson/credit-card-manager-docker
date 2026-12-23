@@ -245,6 +245,75 @@ async function main() {
   r = await api('POST', '/api/memberships/' + archMem + '/txn', { kind: 'consume', amount: 10 }, r.runNo ? token : token);
   check('恢复后 txn 可写', r.status === 201 && r.body.balance === 490, JSON.stringify(r.body).slice(0, 120));
 
+  // ---------- 账单已还款组级联动（v1.5.0）----------
+  console.log('\n== bill paid group linkage ==');
+  // 造 1 张卡种 + 3 张持卡（2 张进组），各组员有同月账单
+  r = await api('POST', '/api/cards', { bank: '联动银行', name: '联动测试卡', level: '白金', org: '银联', annualFee: '480' }, token);
+  check('创建卡种', r.status === 201 && r.body.id, 'status=' + r.status);
+  const linkCardId = r.body.cardId || r.body.id;
+  const mkHolder = async (alias) => {
+    const rr = await api('POST', '/api/mycards', { cardId: linkCardId, alias, creditLimit: '50000' }, token);
+    return rr.body.id;
+  };
+  const hA = await mkHolder('联动甲');
+  const hB = await mkHolder('联动乙');
+  const hC = await mkHolder('联动丙');
+  // 建组：甲+乙进组，丙独立
+  r = await api('POST', '/api/billgroups', { name: '联动测试组', memberIds: [hA, hB] }, token);
+  check('创建账单组(甲+乙)', r.status === 201, JSON.stringify(r.body).slice(0, 120));
+  const linkGrpId = r.body.id;
+  const mkBill = async (myCardId, amount, dueDate) => {
+    const rr = await api('POST', '/api/bills', { myCardId, month: '2026-12', amount, dueDate, paid: '未还' }, token);
+    return rr.body.id;
+  };
+  const bA = await mkBill(hA, 3000, '2026-12-28');
+  const bB = await mkBill(hB, 2000, '2026-12-28');
+  const bC = await mkBill(hC, 1500, '2026-12-28');
+
+  // 1. 组内联动：甲点标记已还 → 整组（甲+乙）同月已还，丙不动
+  r = await api('POST', '/api/bills/' + bA + '/paid', { paid: '已还' }, token);
+  check('组内标记已还 → groupLinked', r.status === 200 && r.body.groupLinked === true, JSON.stringify(r.body).slice(0, 150));
+  check('组内联动 affected=2', r.body.affected === 2, 'affected=' + r.body.affected);
+  r = await api('GET', '/api/bills?paid=' + encodeURIComponent('未还'), undefined, token);
+  check('组内整月联动：甲乙已还，仅剩丙未还', (r.body || []).filter((x) => x.month === '2026-12' && [bA, bB, bC].includes(x.id)).length === 1
+    && (r.body || []).some((x) => x.id === bC), 'len=' + (r.body || []).length);
+  r = await api('GET', '/api/bills', undefined, token);
+  const afterLink = new Map((r.body || []).map((x) => [x.id, x]));
+  check('联动后甲已还且 paidDate 自动回填', afterLink.get(bA) && afterLink.get(bA).paid === '已还' && !!afterLink.get(bA).paidDate, JSON.stringify(afterLink.get(bA)));
+  check('联动后乙已还', afterLink.get(bB) && afterLink.get(bB).paid === '已还', JSON.stringify(afterLink.get(bB)));
+  check('丙不联动仍未还', afterLink.get(bC) && afterLink.get(bC).paid === '未还', JSON.stringify(afterLink.get(bC)));
+
+  // 2. 幂等：重复标记不重写 paidDate
+  const firstPaidAt = afterLink.get(bA).paidDate;
+  r = await api('POST', '/api/bills/' + bA + '/paid', { paid: '已还' }, token);
+  check('重复标记幂等', r.status === 200, 'status=' + r.status);
+  r = await api('GET', '/api/bills', undefined, token);
+  const afterIdem = new Map((r.body || []).map((x) => [x.id, x]));
+  check('幂等后 paidDate 未变', afterIdem.get(bA).paidDate === firstPaidAt, firstPaidAt + ' vs ' + afterIdem.get(bA).paidDate);
+
+  // 3. 反向不联动：甲标记未还 → 仅甲恢复未还，乙仍已还
+  r = await api('POST', '/api/bills/' + bA + '/paid', { paid: '未还' }, token);
+  check('反向标记 → groupLinked=false', r.status === 200 && r.body.groupLinked === false, JSON.stringify(r.body).slice(0, 150));
+  r = await api('GET', '/api/bills', undefined, token);
+  const afterRev = new Map((r.body || []).map((x) => [x.id, x]));
+  check('反向仅本条恢复未还', afterRev.get(bA).paid === '未还' && afterRev.get(bA).paidDate === '', JSON.stringify(afterRev.get(bA)));
+  check('乙保持已还', afterRev.get(bB).paid === '已还', JSON.stringify(afterRev.get(bB)));
+
+  // 4. 提醒引擎口径：组内任一未还 → 组提醒仍在
+  const { collectReminders } = require(ROOT + '/server/reminder');
+  const holders = [hA, hB, hC].map((hid) => ({ id: hid, billGroupId: hid === hC ? '' : linkGrpId, payment: { lastPayDate: '2026-12-10' } }));
+  const cfgRules = { billBeforeDays: 30, billOverdueRemind: true };
+  const items = collectReminders(holders, { rules: cfgRules, sentLog: {} }, new Date('2026-12-20T10:00:00'), (r.body || []).filter((x) => x.month === '2026-12'));
+  const grpItems = items.filter((it) => it.key && it.key.includes('bill:group:' + linkGrpId));
+  check('组内一卡已还一卡未还 → 组提醒仍产生', grpItems.length === 1, 'grpItems=' + grpItems.length + ' keys=' + items.map((x) => x.key).join(','));
+  // 甲也标记已还后 → 组提醒消失
+  await api('POST', '/api/bills/' + bA + '/paid', { paid: '已还' }, token);
+  r = await api('GET', '/api/bills', undefined, token);
+  const items2 = collectReminders(holders, { rules: cfgRules, sentLog: {} }, new Date('2026-12-20T10:00:00'), (r.body || []).filter((x) => x.month === '2026-12'));
+  check('整组标记已还 → 组提醒消失', items2.filter((it) => it.key && it.key.includes('bill:group:' + linkGrpId)).length === 0, 'keys=' + items2.map((x) => x.key).join(','));
+  const cItems = items2.filter((it) => it.key && it.key.includes(hC));
+  check('丙（未还、不在组）仍有逐卡提醒', cItems.length === 1, 'keys=' + items2.map((x) => x.key).join(','));
+
   // ---------- 清理 ----------
   console.log('\n== cleanup ==');
   r = await api('DELETE', '/api/knowledge/' + kgId, undefined, token);
