@@ -12,5 +12,7 @@
     "dev": "npm run build && wrangler dev",
     "test": "node test/smoke.js"
   },
-  "devDependencies": {}
+  "devDependencies": {
+    "wrangler": "^4.177.0"
+  }
 }
