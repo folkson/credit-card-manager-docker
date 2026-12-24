@@ -1775,7 +1775,9 @@ async function handle(method, pathname, url, body, req) {
           bills[j] = { ...b, paid: '已还', paidDate: U.parseDateStr(b.paidDate) ? b.paidDate : today };
         }
         store.write('bills', bills);
-        return json({ ok: true, groupLinked: true, affected: bills.filter((b) => memberIds.has(b.myCardId) && b.month === cur.month).length, bill: cur });
+        // ★ 修复：循环用 bills[j] = {...} 替换数组元素，cur 仍指旧对象引用，
+        //   bill: cur 会返回 paid 恒为 '未还' 的陈旧数据。改回按 id 重取最新元素。
+        return json({ ok: true, groupLinked: true, affected: bills.filter((b) => memberIds.has(b.myCardId) && b.month === cur.month).length, bill: bills.find((b) => b.id === billPaidMatch[1]) });
       }
     }
     // 单卡（或反向标记未还）：只动本条
