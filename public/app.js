@@ -873,6 +873,7 @@ const SYNC = {
   _restored: false,     // 首次云端校验/恢复是否已完成（失败保持 false，自动上传封锁）
   _pushing: null,       // 进行中的推送 promise（并发互斥，防重复建 Gist）
   _skipNextPush: false, // 从云端恢复导入后跳过一次冗余回传
+  _lastOkAt: (function () { try { return localStorage.getItem('ghLastOkAt') || ''; } catch (e) { return ''; } })(), // 上次同步成功时间（ISO，持久化展示用）
 };
 const GH_API = 'https://api.github.com';
 const SYNC_FILE = 'guanka-sync.json';
@@ -884,13 +885,29 @@ function localHasData() {
 function syncStatus(kind, msg) {
   SYNC._status = kind; SYNC._msg = msg || '';
 }
+// 同步时间简短显示：当天只显示「时:分」，跨天显示「月-日 时:分」
+function formatSyncTime(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  const now = new Date();
+  const pad = (n) => (n < 10 ? '0' + n : '' + n);
+  const hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
+  if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) return hm;
+  return (d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + hm;
+}
 function syncStatusText() {
   const map = {
     ok: ['已同步', 'var(--green)'], syncing: ['同步中…', 'var(--blue)'],
     err: ['同步异常', 'var(--red)'], off: ['未开启', 'var(--text-3)'],
   };
   const m = map[SYNC._status] || map.off;
-  return { text: m[0] + (SYNC._msg && SYNC._status === 'err' ? '：' + SYNC._msg : ''), color: m[1] };
+  let text = m[0];
+  if (SYNC._status === 'ok' && SYNC._lastOkAt) { // ok 时追加「 · 同步时间」
+    const t = formatSyncTime(SYNC._lastOkAt);
+    if (t) text = m[0] + ' · ' + t;
+  }
+  return { text: text + (SYNC._msg && SYNC._status === 'err' ? '：' + SYNC._msg : ''), color: m[1] };
 }
 
 async function syncDeriveKey(pass, salt) {
@@ -986,6 +1003,8 @@ async function syncPush() {
           throw e;
         }
       }
+      SYNC._lastOkAt = new Date().toISOString(); // 记录本次同步成功时间并持久化
+      try { localStorage.setItem('ghLastOkAt', SYNC._lastOkAt); } catch (e) {}
       syncStatus('ok');
     } catch (e) {
       syncStatus('err', e.message);
@@ -1039,7 +1058,10 @@ async function initCloudSync() {
     const r = await api('/api/mycards/import', { method: 'POST', body: { data: remote, mode: 'merge' } });
     const n = (r.importedCards || 0) + (r.consumptions || 0) + (r.benefitRecords || 0) + (r.bills || 0) +
       (r.memberships || 0) + (r.vouchers || 0) + (r.voucherBrands || 0) + (r.knowledge || 0);
-    if (!n) SYNC._skipNextPush = true; // 完全幂等 → 无需回传
+    if (!n) { // 完全幂等 → 无需回传；此时云端即最新，状态置 ok（否则弹窗会误显「未开启」）
+      SYNC._skipNextPush = true;
+      syncStatus('ok');
+    }
     else toast('已从云端合并 ' + r.importedCards + ' 张持卡等数据');
     SYNC._restored = true;
     await loadAll(); // 有合并时 loadAll 会带着并集自动上传
