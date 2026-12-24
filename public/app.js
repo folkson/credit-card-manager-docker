@@ -885,16 +885,13 @@ function localHasData() {
 function syncStatus(kind, msg) {
   SYNC._status = kind; SYNC._msg = msg || '';
 }
-// 同步时间简短显示：当天只显示「时:分」，跨天显示「月-日 时:分」
+// 同步时间显示：始终含年月日（用户要求，不管何时都带日期）
 function formatSyncTime(iso) {
   if (!iso) return '';
   const d = new Date(iso);
   if (isNaN(d.getTime())) return '';
-  const now = new Date();
   const pad = (n) => (n < 10 ? '0' + n : '' + n);
-  const hm = pad(d.getHours()) + ':' + pad(d.getMinutes());
-  if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate()) return hm;
-  return (d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + hm;
+  return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
 }
 function syncStatusText() {
   const map = {
