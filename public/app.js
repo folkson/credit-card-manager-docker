@@ -869,7 +869,15 @@ const SYNC = {
   gistId: (function () { try { return localStorage.getItem('ghGistId') || ''; } catch (e) { return ''; } })(),
   pass: (function () { try { return localStorage.getItem('ghPass') || ''; } catch (e) { return ''; } })(),
   on: (function () { try { return localStorage.getItem('ghOn') === '1'; } catch (e) { return false; } })(),
-  ready: false, pushTimer: null, _status: 'off', _msg: '',
+  ready: false, pushTimer: null, _msg: '',
+  // 初始状态从持久化状态推导：同步开着且上次成功时间存在 → 直接恢复「已同步」，
+  // 避免刷新后弹窗在后台校验完成前显示冻结的「未开启」（_status 纯内存，刷新即丢）
+  _status: (function () {
+    try {
+      if (localStorage.getItem('ghOn') === '1' && localStorage.getItem('ghLastOkAt')) return 'ok';
+    } catch (e) {}
+    return 'off';
+  })(),
   _restored: false,     // 首次云端校验/恢复是否已完成（失败保持 false，自动上传封锁）
   _pushing: null,       // 进行中的推送 promise（并发互斥，防重复建 Gist）
   _skipNextPush: false, // 从云端恢复导入后跳过一次冗余回传
@@ -884,6 +892,15 @@ function localHasData() {
 
 function syncStatus(kind, msg) {
   SYNC._status = kind; SYNC._msg = msg || '';
+  // 弹窗已打开时就地刷新状态行，无需关掉重开（后台校验完成时状态翻转可见）。
+  // syncStatusText 定义在后但函数声明提升，此处调用无碍；textContent 赋值与
+  // openCloudSyncModal 中 esc(st.text) 后的纯文本等价，等效安全。
+  const el = document.getElementById('sync-stat');
+  if (el) {
+    const st = syncStatusText();
+    el.textContent = st.text;
+    el.style.color = st.color;
+  }
 }
 // 同步时间显示：始终含年月日（用户要求，不管何时都带日期）
 function formatSyncTime(iso) {
@@ -1050,7 +1067,7 @@ async function initCloudSync() {
   if (!SYNC.on || !SYNC.token) { syncStatus('off'); SYNC._restored = true; return; }
   try {
     const remote = await syncPull();
-    if (!remote || !Array.isArray(remote.myCards)) { SYNC._restored = true; return; } // 云端为空 → 可安全上传
+    if (!remote || !Array.isArray(remote.myCards)) { syncStatus('ok'); SYNC._restored = true; return; } // 云端为空 → 可安全上传（同步开着且云端校验已通过，状态应为「已同步」而非「未开启」）
     // 云端有备份：merge 导入（幂等，重复项全跳过），本地与云端取并集
     const r = await api('/api/mycards/import', { method: 'POST', body: { data: remote, mode: 'merge' } });
     const n = (r.importedCards || 0) + (r.consumptions || 0) + (r.benefitRecords || 0) + (r.bills || 0) +

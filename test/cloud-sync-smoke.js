@@ -91,6 +91,8 @@ function SYNC_skipNextPushConsumed(ctx) {
 
 const sandbox = {
   console, localStorage,
+  // syncStatus() 写内存后就地刷新弹窗 DOM（#sync-stat），测试沙箱无弹窗 → getElementById 返回 null（不触发 DOM 更新，仅内存状态）
+  document: { getElementById: () => null },
   crypto: globalThis.crypto,           // Node 20 内置 WebCrypto，与浏览器一致
   TextEncoder, TextDecoder,
   btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
